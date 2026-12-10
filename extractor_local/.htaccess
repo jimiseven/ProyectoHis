@@ -1,0 +1,8 @@
+# Bloquea acceso HTTP directo si extractor_local queda dentro de htdocs/public_html
+<IfModule mod_authz_core.c>
+    Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>

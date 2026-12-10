@@ -1,0 +1,230 @@
+"""Patient identity resolution, cross-month stay consolidation, and readmission detection."""
+
+from __future__ import annotations
+
+import difflib
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Optional
+
+from clinical_parser import ParsedDocument, parse_document, summarize_episode
+from inventory import PatientMonthFolder
+from readers import DocComReader
+from taxonomy import CategoryRule, phonetic_tokens
+
+
+def names_match_score(name_a: str, name_b: str) -> tuple[float, str]:
+    """Compare two Spanish patient names and return (score 0..1, match_level)."""
+    toks_a = set(phonetic_tokens(name_a))
+    toks_b = set(phonetic_tokens(name_b))
+    if not toks_a or not toks_b:
+        return 0.0, "NONE"
+    if toks_a == toks_b:
+        return 1.0, "EXACT_PHONETIC"
+
+    key_a = " ".join(sorted(toks_a))
+    key_b = " ".join(sorted(toks_b))
+    ratio = difflib.SequenceMatcher(None, key_a, key_b).ratio()
+
+    common = toks_a & toks_b
+    # Subset match like "WALKER BUSTAMANTE GARCIA" vs "RAMIRO WALKER BUSTAMANTE GARCIA"
+    if len(common) >= 2 and (toks_a <= toks_b or toks_b <= toks_a):
+        return max(ratio, 0.90), "SUBSET_TOKENS"
+
+    # Fuzzy match for minor typos like "MENECES" vs "MENESES"
+    if ratio >= 0.88 and len(common) >= 1:
+        return ratio, "FUZZY_HIGH"
+    if ratio >= 0.78 and len(common) >= 2:
+        return ratio, "FUZZY_REVIEW"
+    return ratio, "NONE"
+
+
+@dataclass
+class ParsedFolderBundle:
+    """Folder along with its parsed clinical documents and date span."""
+
+    folder: PatientMonthFolder
+    docs: list[ParsedDocument]
+    min_date: Optional[date]
+    max_date: Optional[date]
+    has_admission: bool
+    has_formal_close: bool
+    md5s: set[str]
+
+
+def _month_index(year: Optional[int], month: Optional[int]) -> Optional[int]:
+    if year is None or month is None:
+        return None
+    return year * 12 + (month - 1)
+
+
+def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBundle) -> bool:
+    """Decide if two folders of the same patient represent one stay crossing month boundary."""
+    # Identical clinical documents copied between months -> definitely same stay
+    if prev_b.md5s & next_b.md5s:
+        return True
+
+    m1 = _month_index(prev_b.folder.year, prev_b.folder.month)
+    m2 = _month_index(next_b.folder.year, next_b.folder.month)
+    if m1 is None or m2 is None:
+        return False
+    month_diff = m2 - m1
+    if month_diff == 0:
+        return True
+    if month_diff != 1:
+        return False
+
+    # Adjacent month (month_diff == 1):
+    # If next folder does NOT have a new admission note, it's a continuation
+    if not next_b.has_admission:
+        return True
+
+    # If dates are contiguous (<= 2 days gap) and prev folder didn't formally close before next started
+    if prev_b.max_date and next_b.min_date:
+        gap = (next_b.min_date - prev_b.max_date).days
+        if -5 <= gap <= 2 and not prev_b.has_formal_close:
+            return True
+
+    return False
+
+
+def build_episodes(
+    folders: list[PatientMonthFolder],
+    rules: list[CategoryRule],
+    doc_reader: Optional[DocComReader] = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Parse all folders, merge cross-month stays, and mark repeat patients."""
+    bundles: list[ParsedFolderBundle] = []
+    for folder in folders:
+        parsed_docs: list[ParsedDocument] = []
+        for entry in folder.files:
+            parsed_docs.append(
+                parse_document(entry, folder.year, folder.month, doc_reader=doc_reader)
+            )
+        dates = [d.doc_date for d in parsed_docs if d.doc_date is not None]
+        bundles.append(
+            ParsedFolderBundle(
+                folder=folder,
+                docs=parsed_docs,
+                min_date=min(dates) if dates else None,
+                max_date=max(dates) if dates else None,
+                has_admission=any(d.role == "ADMISION" for d in parsed_docs),
+                has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in parsed_docs),
+                md5s={d.entry.md5 for d in parsed_docs},
+            )
+        )
+
+    # Cluster folders by patient identity across all months/years
+    patient_clusters: list[dict[str, Any]] = []
+    for b in bundles:
+        # Use internal parsed name if reliable, else cleaned folder name
+        rep_name = next((d.patient_name for d in b.docs if d.patient_name), None) or b.folder.patient_name_clean
+        best_cluster = None
+        best_score = 0.0
+        best_level = "NONE"
+
+        for cluster in patient_clusters:
+            score, level = names_match_score(rep_name, cluster["canonical_name"])
+            score2, level2 = names_match_score(b.folder.patient_name_clean, cluster["canonical_name"])
+            if score2 > score and level2 != "NONE":
+                score, level = score2, level2
+            if level != "NONE" and score > best_score:
+                best_score = score
+                best_level = level
+                best_cluster = cluster
+
+        if best_cluster is not None and best_level in {"EXACT_PHONETIC", "SUBSET_TOKENS", "FUZZY_HIGH"}:
+            best_cluster["bundles"].append((b, best_level, best_score))
+            if len(rep_name) > len(best_cluster["canonical_name"]):
+                best_cluster["canonical_name"] = rep_name
+        else:
+            patient_clusters.append(
+                {
+                    "canonical_name": rep_name,
+                    "bundles": [(b, "ORIGIN", 1.0)],
+                }
+            )
+
+    episodes_out: list[dict[str, Any]] = []
+    cross_month_merged = 0
+    cross_month_md5_deduped = 0
+
+    for cluster in patient_clusters:
+        items = sorted(
+            cluster["bundles"],
+            key=lambda x: (
+                x[0].folder.year or 0,
+                x[0].folder.month or 0,
+                x[0].min_date or date(1900, 1, 1),
+            ),
+        )
+
+        # Group consecutive folders belonging to the same stay
+        stay_groups: list[list[tuple[ParsedFolderBundle, str, float]]] = []
+        for item in items:
+            b = item[0]
+            if stay_groups and _should_merge_consecutive(stay_groups[-1][-1][0], b):
+                stay_groups[-1].append(item)
+                cross_month_merged += 1
+            else:
+                stay_groups.append([item])
+
+        prev_discharge: Optional[date] = None
+        for idx, grp in enumerate(stay_groups):
+            all_docs: list[ParsedDocument] = []
+            seen_md5: set[str] = set()
+            dup_count = sum(x[0].folder.duplicate_files_skipped for x in grp)
+            folder_paths: list[str] = []
+            ind_dates: list[str] = []
+
+            for bundle, match_lvl, match_sc in grp:
+                folder_paths.append(bundle.folder.folder_label)
+                ind_dates.extend(bundle.folder.indicaciones_dates)
+                for doc in bundle.docs:
+                    if doc.entry.md5 in seen_md5:
+                        dup_count += 1
+                        cross_month_md5_deduped += 1
+                        continue
+                    seen_md5.add(doc.entry.md5)
+                    all_docs.append(doc)
+
+            first_folder = grp[0][0].folder
+            ep_key = folder_paths[0]
+            ep = summarize_episode(
+                episode_key=ep_key,
+                folder_paths=folder_paths,
+                folder_patient_name=first_folder.patient_name_clean,
+                parsed_docs=all_docs,
+                indicaciones_dates=ind_dates,
+                rules=rules,
+                year=first_folder.year,
+                month=first_folder.month,
+                duplicate_files_skipped=dup_count,
+            )
+            ep["canonical_patient_key"] = " ".join(phonetic_tokens(cluster["canonical_name"]))
+            ep["is_readmission"] = idx > 0
+            ep["episode_sequence"] = idx + 1
+            ep["merged_month_folders"] = len(grp)
+
+            # Calculate days since previous discharge if repeat admission
+            if idx > 0 and prev_discharge and ep["admission_date"]:
+                adm_dt = date.fromisoformat(ep["admission_date"])
+                ep["days_since_prev_discharge"] = (adm_dt - prev_discharge).days
+            else:
+                ep["days_since_prev_discharge"] = None
+
+            if ep["discharge_date"]:
+                prev_discharge = date.fromisoformat(ep["discharge_date"])
+
+            episodes_out.append(ep)
+
+    episodes_out.sort(key=lambda e: (e["admission_date"] or "9999-99-99", e["patient_name"]))
+    merge_stats = {
+        "episodes_generated": len(episodes_out),
+        "unique_patients_estimated": len(patient_clusters),
+        "readmission_episodes": sum(1 for e in episodes_out if e["is_readmission"]),
+        "cross_month_folders_merged": cross_month_merged,
+        "cross_month_md5_duplicates_removed": cross_month_md5_deduped,
+        "episodes_needing_review": sum(1 for e in episodes_out if e["needs_review"]),
+    }
+    return episodes_out, merge_stats

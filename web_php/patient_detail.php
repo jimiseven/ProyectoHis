@@ -1,0 +1,162 @@
+<?php
+require_once __DIR__ . '/config/database.php';
+require_once __DIR__ . '/config/auth.php';
+require_once __DIR__ . '/lib/Helpers.php';
+
+require_login();
+$pdo = get_db();
+$id = (int)($_GET['id'] ?? 0);
+
+$st = $pdo->prepare('SELECT * FROM patients WHERE id = ?');
+$st->execute([$id]);
+$patient = $st->fetch();
+if (!$patient) {
+    set_flash('error', 'Paciente no encontrado.');
+    header('Location: patients.php');
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verify_csrf();
+    $newName = clip_str(norm_upper((string)$_POST['canonical_name']), 180) ?? $patient['canonical_name'];
+    $newKey = clip_str(phonetic_key($newName), 180) ?? $newName;
+    $upd = $pdo->prepare('UPDATE patients SET canonical_name = ?, phonetic_key = ?, document_id = ?, sex = ?, notes = ? WHERE id = ?');
+    $upd->execute([
+        $newName,
+        $newKey,
+        clip_str((string)($_POST['document_id'] ?? ''), 50),
+        normalize_sex($_POST['sex'] ?? 'UNKNOWN'),
+        trim((string)($_POST['notes'] ?? '')) ?: null,
+        $id,
+    ]);
+    set_flash('success', 'Datos del paciente actualizados.');
+    header("Location: patient_detail.php?id=$id");
+    exit;
+}
+
+$epStmt = $pdo->prepare('SELECT * FROM episodes WHERE patient_id = ? ORDER BY episode_sequence ASC, admission_date ASC, id ASC');
+$epStmt->execute([$id]);
+$episodes = $epStmt->fetchAll();
+
+$dxStmt = $pdo->prepare('SELECT * FROM diagnoses WHERE episode_id = ? ORDER BY phase ASC, id ASC');
+$docStmt = $pdo->prepare('SELECT * FROM episode_documents WHERE episode_id = ? ORDER BY doc_date ASC, id ASC');
+
+$pageTitle = 'Ficha de Paciente - ' . $patient['canonical_name'];
+require __DIR__ . '/includes/header.php';
+?>
+<div class="page-head">
+  <div>
+    <h1><?= h($patient['canonical_name']) ?> <span class="badge badge-gray">ID #<?= (int)$patient['id'] ?></span></h1>
+    <div class="sub">
+      CI/HCL: <strong><?= h($patient['document_id'] ?: 'No registrado') ?></strong> ·
+      Sexo: <strong><?= h($patient['sex']) ?></strong> ·
+      Total ingresos en UCI: <strong><?= count($episodes) ?></strong>
+    </div>
+  </div>
+  <a href="patients.php" class="btn btn-secondary">← Volver a Pacientes</a>
+</div>
+
+<div class="card">
+  <h3>Datos del Paciente</h3>
+  <form method="post" class="filters">
+    <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <div class="field" style="min-width:260px;">
+      <label>Nombre Canónico</label>
+      <input type="text" name="canonical_name" value="<?= h($patient['canonical_name']) ?>" required>
+    </div>
+    <div class="field">
+      <label>CI / Historia Clínica</label>
+      <input type="text" name="document_id" value="<?= h($patient['document_id']) ?>">
+    </div>
+    <div class="field">
+      <label>Sexo</label>
+      <select name="sex">
+        <?php foreach (['F'=>'Femenino','M'=>'Masculino','UNKNOWN'=>'Desconocido'] as $k=>$v): ?>
+          <option value="<?= $k ?>" <?= $patient['sex'] === $k ? 'selected' : '' ?>><?= h($v) ?></option>
+        <?php endforeach; ?>
+      </select>
+    </div>
+    <div class="field" style="min-width:260px;">
+      <label>Notas</label>
+      <input type="text" name="notes" value="<?= h($patient['notes']) ?>" placeholder="Observaciones clínicas...">
+    </div>
+    <button type="submit" class="btn">Guardar Ficha</button>
+  </form>
+</div>
+
+<h2>Historial Cronológico de Internaciones (<?= count($episodes) ?>)</h2>
+<?php foreach ($episodes as $ep):
+    [$stLabel, $stCls] = stay_status_badge($ep['stay_status']);
+    $dxStmt->execute([$ep['id']]);
+    $dxs = $dxStmt->fetchAll();
+    $docStmt->execute([$ep['id']]);
+    $docs = $docStmt->fetchAll();
+?>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+    <div>
+      <h3 style="margin:0;">
+        Ingreso #<?= (int)$ep['episode_sequence'] ?>
+        <?php if ($ep['is_readmission']): ?>
+          <span class="badge badge-purple">Reingreso<?= $ep['days_since_prev_discharge'] !== null ? ' (' . (int)$ep['days_since_prev_discharge'] . ' días después del alta previa)' : '' ?></span>
+        <?php endif; ?>
+        <span class="badge <?= h($stCls) ?>"><?= h($stLabel) ?></span>
+        <?php if ($ep['is_cardiac_surgery']): ?><span class="badge badge-red">Cirugía Cardíaca</span><?php endif; ?>
+        <?php if ($ep['needs_review']): ?><span class="badge badge-amber">Requiere Revisión</span><?php endif; ?>
+      </h3>
+      <div class="sub">
+        Ingreso: <strong><?= h($ep['admission_date'] ?: '—') ?></strong> ·
+        Egreso: <strong><?= h($ep['discharge_date'] ?: '—') ?></strong> ·
+        <?php $epLos = compute_episode_los_days($ep['admission_date'] ?? null, $ep['discharge_date'] ?? null, $ep['los_days'] ?? null); ?>
+        Estancia: <strong><?= $epLos !== null ? $epLos . ' días' : '—' ?></strong> ·
+        Edad: <strong><?= $ep['age_at_admission'] ? (int)$ep['age_at_admission'] . ' años' : '—' ?></strong> ·
+        Procedencia: <strong><?= h($ep['origin_service'] ?: '—') ?></strong>
+      </div>
+      <div class="sub">Carpetas origen: <code><?= h($ep['folder_paths']) ?></code></div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="episode_edit.php?id=<?= (int)$ep['id'] ?>">Editar Episodio</a>
+  </div>
+
+  <?php if ($ep['needs_review'] && $ep['review_reasons']): ?>
+    <div class="alert alert-info"><strong>Motivo de revisión:</strong> <?= h($ep['review_reasons']) ?></div>
+  <?php endif; ?>
+
+  <div class="grid-2">
+    <div>
+      <h4>Diagnósticos de Ingreso</h4>
+      <ul>
+        <?php $hasAdm = false; foreach ($dxs as $d): if ($d['phase'] !== 'ADMISSION') continue; $hasAdm = true; ?>
+          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
+        <?php endforeach; if (!$hasAdm): ?><li class="sub">Sin diagnósticos de ingreso registrados</li><?php endif; ?>
+      </ul>
+    </div>
+    <div>
+      <h4>Diagnósticos de Egreso / Defunción</h4>
+      <ul>
+        <?php $hasDis = false; foreach ($dxs as $d): if ($d['phase'] !== 'DISCHARGE') continue; $hasDis = true; ?>
+          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
+        <?php endforeach; if (!$hasDis): ?><li class="sub">Sin diagnósticos de egreso registrados</li><?php endif; ?>
+      </ul>
+    </div>
+  </div>
+
+  <?php if ($docs): ?>
+    <details style="margin-top:10px;">
+      <summary style="cursor:pointer;font-weight:600;color:#334155;">Archivos vinculados (<?= count($docs) ?>, duplicados omitidos: <?= (int)$ep['duplicate_files_skipped'] ?>)</summary>
+      <ul style="font-size:0.85rem;">
+        <?php foreach ($docs as $doc): ?>
+          <li><span class="badge badge-gray"><?= h($doc['doc_role']) ?></span> <?= h($doc['doc_date'] ?: 's/f') ?> — <code><?= h($doc['rel_path'] ?: $doc['filename']) ?></code></li>
+        <?php endforeach; ?>
+      </ul>
+    </details>
+  <?php endif; ?>
+
+  <?php if ($ep['clinical_excerpt']): ?>
+    <details style="margin-top:8px;">
+      <summary style="cursor:pointer;font-weight:600;color:#334155;">Ver extracto clínico de admisión / alta</summary>
+      <pre class="excerpt" style="margin-top:8px;"><?= h($ep['clinical_excerpt']) ?></pre>
+    </details>
+  <?php endif; ?>
+</div>
+<?php endforeach; ?>
+<?php require __DIR__ . '/includes/footer.php'; ?>

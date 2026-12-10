@@ -1,0 +1,223 @@
+{
+  "categories": [
+    {
+      "name": "Cirugía Cardíaca",
+      "is_cardiac_surgery": true,
+      "color": "#dc2626",
+      "keywords": [
+        "cirugia cardiaca",
+        "postoperatorio de cirugia cardiaca",
+        "revascularizacion miocardica",
+        "cambio valvular",
+        "reemplazo valvular",
+        "plastia valvular",
+        "cec",
+        "circulacion extracorporea",
+        "puente aortocoronario",
+        "bypass coronario",
+        "by pass coronario",
+        "bentall",
+        "diseccion aortica",
+        "valvula aortica",
+        "valvula mitral",
+        "protesis valvular",
+        "tumor intracardiaco",
+        "pericardiectomia",
+        "tetralogia de fallot",
+        "recambio valvular",
+        "estenosis aortica severa"
+      ]
+    },
+    {
+      "name": "Cardiovascular / Hemodinamia",
+      "is_cardiac_surgery": false,
+      "color": "#ea580c",
+      "keywords": [
+        "infarto agudo de miocardio",
+        "iamcest",
+        "iamsest",
+        "sindrome coronario",
+        "enfermedad arterial coronaria",
+        "angioplastia",
+        "stent",
+        "insuficiencia cardiaca",
+        "fibrilacion auricular",
+        "taquicardia ventricular",
+        "bloqueo av",
+        "marcapasos",
+        "paro cardiorrespiratorio",
+        "hipertension arterial",
+        "crisis hipertensiva",
+        "edema agudo de pulmon",
+        "tromboembolismo pulmonar",
+        "shock cardiogenico"
+      ]
+    },
+    {
+      "name": "Sepsis / Infeccioso",
+      "is_cardiac_surgery": false,
+      "color": "#ca8a04",
+      "keywords": [
+        "sepsis",
+        "shock septico",
+        "choque septico",
+        "neumonia",
+        "absceso",
+        "colangitis",
+        "celulitis",
+        "peritonitis",
+        "bacteriemia",
+        "klebsiella",
+        "pseudomona",
+        "tuberculosis",
+        "covid",
+        "sars-cov",
+        "infeccion urinaria",
+        "pielonefritis",
+        "meningitis"
+      ]
+    },
+    {
+      "name": "Neurológico / Neuroquirúrgico",
+      "is_cardiac_surgery": false,
+      "color": "#7c3aed",
+      "keywords": [
+        "hematoma subdural",
+        "hematoma epidural",
+        "hemorragia subaracnoidea",
+        "hemorragia intraparenquimatosa",
+        "acv",
+        "accidente cerebrovascular",
+        "evento cerebrovascular",
+        "infarto cerebral",
+        "ictus",
+        "tce",
+        "traumatismo craneoencefalico",
+        "craneotomia",
+        "craniectomia",
+        "macroadenoma",
+        "estatus epileptico",
+        "convulsion",
+        "encefalopatia",
+        "tumor cerebral"
+      ]
+    },
+    {
+      "name": "Abdominal / Digestivo",
+      "is_cardiac_surgery": false,
+      "color": "#0d9488",
+      "keywords": [
+        "pancreatitis",
+        "hemorragia digestiva",
+        "ulcera duodenal",
+        "ulcera gastrica",
+        "colecistitis",
+        "coledocolitiasis",
+        "ercp",
+        "cpre",
+        "laparotomia",
+        "laparostomia",
+        "obstruccion intestinal",
+        "isquemia mesenterica",
+        "insuficiencia hepatica",
+        "cirrosis",
+        "trombosis de vena porta"
+      ]
+    },
+    {
+      "name": "Respiratorio",
+      "is_cardiac_surgery": false,
+      "color": "#2563eb",
+      "keywords": [
+        "insuficiencia respiratoria",
+        "sdra",
+        "distres respiratorio",
+        "epoc",
+        "asma bronquial",
+        "derrame pleural",
+        "neumotorax",
+        "hemotorax",
+        "ventilacion mecanica",
+        "traqueostomia",
+        "broncoaspiracion"
+      ]
+    },
+    {
+      "name": "Renal / Hidroelectrolítico",
+      "is_cardiac_surgery": false,
+      "color": "#0284c7",
+      "keywords": [
+        "injuria renal",
+        "insuficiencia renal",
+        "enfermedad renal cronica",
+        "hemodialisis",
+        "sindrome uremico",
+        "trastorno hidroelectrolitico",
+        "hipokalemia",
+        "hiperkalemia",
+        "hiponatremia",
+        "hipernatremia",
+        "acidosis",
+        "alcalosis"
+      ]
+    },
+    {
+      "name": "Metabólico / Endocrino",
+      "is_cardiac_surgery": false,
+      "color": "#059669",
+      "keywords": [
+        "cetoacidosis diabetica",
+        "estado hiperosmolar",
+        "diabetes mellitus",
+        "hipoglicemia",
+        "hiperglicemia",
+        "dislipidemia",
+        "obesidad"
+      ]
+    },
+    {
+      "name": "Trauma / Politraumatismo",
+      "is_cardiac_surgery": false,
+      "color": "#b45309",
+      "keywords": [
+        "politraumatismo",
+        "policontuso",
+        "trauma cerrado",
+        "trauma abierto",
+        "trauma toracico",
+        "trauma abdominal",
+        "fractura",
+        "shock hipovolemico"
+      ]
+    },
+    {
+      "name": "Obstétrico / Ginecológico",
+      "is_cardiac_surgery": false,
+      "color": "#db2777",
+      "keywords": [
+        "preeclampsia",
+        "eclampsia",
+        "sindrome de hellp",
+        "hemorragia obstetrica",
+        "atonía uterina",
+        "cesarea",
+        "histerectomia",
+        "puerperio"
+      ]
+    },
+    {
+      "name": "Postoperatorio General",
+      "is_cardiac_surgery": false,
+      "color": "#4f46e5",
+      "keywords": [
+        "postoperatorio",
+        "post operatorio",
+        "posquirurgico",
+        "postquirurgico",
+        "post angioplastia",
+        "po inmediato",
+        "po mediato"
+      ]
+    }
+  ]
+}

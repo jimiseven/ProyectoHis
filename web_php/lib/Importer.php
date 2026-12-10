@@ -1,0 +1,295 @@
+<?php
+/**
+ * Importador unificado para lotes JSON, episodios PHP y reclasificación por palabras clave.
+ */
+
+require_once __DIR__ . '/Helpers.php';
+require_once __DIR__ . '/PatientMatcher.php';
+
+class Importer
+{
+    public static function loadKeywordRules(PDO $pdo): array
+    {
+        $rows = $pdo->query('SELECT * FROM keyword_rules ORDER BY is_cardiac_surgery DESC, id ASC')->fetchAll();
+        foreach ($rows as &$r) {
+            $parts = array_filter(array_map(fn($x) => norm_lower(trim($x)), explode(',', $r['keywords_text'])));
+            $r['keywords'] = array_values(array_unique($parts));
+        }
+        return $rows;
+    }
+
+    public static function classifyDiagnosis(string $dxText, array $rules): array
+    {
+        $norm = norm_lower($dxText);
+        $cats = [];
+        $kws = [];
+        $isCardiac = false;
+
+        foreach ($rules as $rule) {
+            $hits = [];
+            foreach ($rule['keywords'] as $kw) {
+                if ($kw === '') continue;
+                if (strlen($kw) <= 4) {
+                    if (preg_match('/\b' . preg_quote($kw, '/') . '\b/', $norm)) {
+                        $hits[] = $kw;
+                    }
+                } elseif (str_contains($norm, $kw)) {
+                    $hits[] = $kw;
+                }
+            }
+            if ($hits) {
+                $cats[] = $rule['category_name'];
+                $kws = array_merge($kws, $hits);
+                if (!empty($rule['is_cardiac_surgery'])) {
+                    $isCardiac = true;
+                }
+            }
+        }
+        return [$cats, array_values(array_unique($kws)), $isCardiac];
+    }
+
+    public static function importEpisodes(PDO $pdo, array $episodes, string $sourceName, string $sourceType, string $username = 'admin'): array
+    {
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+        $rules = self::loadKeywordRules($pdo);
+        $allowedSources = ['JSON_LOTE', 'ZIP_MES', 'PACIENTE_INDIVIDUAL', 'JSON_MANUAL'];
+        $safeSourceType = in_array($sourceType, $allowedSources, true) ? $sourceType : 'JSON_LOTE';
+        $batchStmt = $pdo->prepare('INSERT INTO import_batches (source_name, source_type, uploaded_by) VALUES (?, ?, ?)');
+        $batchStmt->execute([
+            clip_str($sourceName, 180) ?? 'lote_importado',
+            $safeSourceType,
+            clip_str($username, 60),
+        ]);
+        $batchId = (int)$pdo->lastInsertId();
+
+        $imported = 0;
+        $updated = 0;
+        $touchedPatients = [];
+
+        foreach ($episodes as $ep) {
+            [$patientId, $possibleDup] = PatientMatcher::resolveOrCreatePatient($pdo, $ep);
+            $touchedPatients[$patientId] = true;
+
+            $reasons = $ep['review_reasons'] ?? [];
+            if ($possibleDup) {
+                $reasons[] = 'Posible paciente repetido con variación ortográfica (verificar fusión)';
+            }
+            $needsReview = !empty($ep['needs_review']) || count($reasons) > 0;
+
+            // Clasificar diagnósticos con las reglas actuales en BD
+            $admDx = $ep['admission_diagnoses'] ?? [];
+            $disDx = $ep['discharge_diagnoses'] ?? [];
+            $allCats = [];
+            $allKws = [];
+            $isCardiac = false;
+            $dxRows = [];
+
+            foreach ([['ADMISSION', $admDx], ['DISCHARGE', $disDx]] as [$phase, $list]) {
+                foreach ($list as $rawDx) {
+                    [$cats, $kws, $card] = self::classifyDiagnosis((string)$rawDx, $rules);
+                    if ($card) $isCardiac = true;
+                    foreach ($cats as $c) {
+                        if (!in_array($c, $allCats, true)) $allCats[] = $c;
+                    }
+                    foreach ($kws as $k) {
+                        if (!in_array($k, $allKws, true)) $allKws[] = $k;
+                    }
+                    $dxRows[] = [$phase, (string)$rawDx, implode(', ', $cats), implode(', ', $kws)];
+                }
+            }
+
+            if (!$isCardiac && !empty($ep['clinical_excerpt'])) {
+                [$catsExtra, $kwsExtra, $cardExtra] = self::classifyDiagnosis(
+                    mb_substr((string)$ep['clinical_excerpt'], 0, 3000, 'UTF-8'),
+                    array_values(array_filter($rules, fn($r) => !empty($r['is_cardiac_surgery'])))
+                );
+                if ($cardExtra) {
+                    $isCardiac = true;
+                    if (!in_array('Cirugía Cardíaca', $allCats, true)) {
+                        array_unshift($allCats, 'Cirugía Cardíaca');
+                    }
+                    $allKws = array_values(array_unique(array_merge($allKws, $kwsExtra)));
+                }
+            }
+
+            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true);
+            $epKeyRaw = $ep['episode_key'] ?? ($patientId . '_' . ($ep['admission_date'] ?? date('Y-m-d')) . '_' . substr(md5(json_encode($ep)), 0, 8));
+            $epKey = clip_str((string)$epKeyRaw, 255) ?? ($patientId . '_' . substr(md5(json_encode($ep)), 0, 12));
+
+            $existing = $pdo->prepare('SELECT id FROM episodes WHERE episode_key = ? LIMIT 1');
+            $existing->execute([$epKey]);
+            $exRow = $existing->fetch();
+
+            $folderPathsStr = is_array($ep['folder_paths'] ?? null) ? implode(' | ', $ep['folder_paths']) : (string)($ep['folder_paths'] ?? $epKey);
+            $reasonsStr = implode('; ', array_unique($reasons));
+            $admDate = normalize_db_date($ep['admission_date'] ?? null);
+            $disDate = normalize_db_date($ep['discharge_date'] ?? null);
+            $stayStatus = normalize_stay_status($ep['stay_status'] ?? 'SIN_NOTA_ALTA');
+            $originService = clip_str(isset($ep['origin_service']) ? (string)$ep['origin_service'] : null, 120);
+            $primaryDx = clip_str(isset($ep['primary_diagnosis']) ? (string)$ep['primary_diagnosis'] : null, 500);
+            $catsCache = clip_str(implode(', ', $allCats), 500) ?? '';
+            $kwsCache = clip_str(implode(', ', $allKws), 500) ?? '';
+            $yearVal = isset($ep['year']) && $ep['year'] !== null && $ep['year'] !== '' ? (int)$ep['year'] : null;
+            $monthVal = isset($ep['month']) && $ep['month'] !== null && $ep['month'] !== '' ? (int)$ep['month'] : null;
+            $ageVal = isset($ep['age_years']) && $ep['age_years'] !== null && $ep['age_years'] !== '' ? (int)$ep['age_years'] : null;
+            $losVal = compute_episode_los_days($admDate, $disDate, $ep['los_days'] ?? null);
+
+            if ($exRow) {
+                $epId = (int)$exRow['id'];
+                $upd = $pdo->prepare(
+                    'UPDATE episodes SET patient_id=?, batch_id=?, year=?, month=?, folder_paths=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, is_postoperative=?, is_cardiac_surgery=?, origin_service=?, primary_diagnosis=?, categories_cache=?, keywords_cache=?, needs_review=?, review_reasons=?, duplicate_files_skipped=?, clinical_excerpt=? WHERE id=?'
+                );
+                $upd->execute([
+                    $patientId, $batchId, $yearVal, $monthVal, $folderPathsStr,
+                    $ageVal, $admDate, $disDate,
+                    $losVal, $stayStatus,
+                    $isPostop ? 1 : 0, $isCardiac ? 1 : 0, $originService,
+                    $primaryDx, $catsCache, $kwsCache,
+                    $needsReview ? 1 : 0, $reasonsStr, (int)($ep['duplicate_files_skipped'] ?? 0),
+                    $ep['clinical_excerpt'] ?? null, $epId
+                ]);
+                $pdo->prepare('DELETE FROM diagnoses WHERE episode_id = ?')->execute([$epId]);
+                $pdo->prepare('DELETE FROM episode_documents WHERE episode_id = ?')->execute([$epId]);
+                $updated++;
+            } else {
+                $ins = $pdo->prepare(
+                    'INSERT INTO episodes (patient_id, batch_id, episode_key, year, month, folder_paths, age_at_admission, admission_date, discharge_date, los_days, stay_status, is_postoperative, is_cardiac_surgery, origin_service, primary_diagnosis, categories_cache, keywords_cache, needs_review, review_reasons, duplicate_files_skipped, clinical_excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+                );
+                $ins->execute([
+                    $patientId, $batchId, $epKey, $yearVal, $monthVal, $folderPathsStr,
+                    $ageVal, $admDate, $disDate,
+                    $losVal, $stayStatus,
+                    $isPostop ? 1 : 0, $isCardiac ? 1 : 0, $originService,
+                    $primaryDx, $catsCache, $kwsCache,
+                    $needsReview ? 1 : 0, $reasonsStr, (int)($ep['duplicate_files_skipped'] ?? 0),
+                    $ep['clinical_excerpt'] ?? null
+                ]);
+                $epId = (int)$pdo->lastInsertId();
+                $imported++;
+            }
+
+            $dxIns = $pdo->prepare('INSERT INTO diagnoses (episode_id, phase, raw_text, matched_categories, matched_keywords) VALUES (?, ?, ?, ?, ?)');
+            foreach ($dxRows as $dr) {
+                $dxIns->execute([
+                    $epId,
+                    $dr[0] === 'DISCHARGE' ? 'DISCHARGE' : 'ADMISSION',
+                    clip_str($dr[1], 580) ?? '',
+                    clip_str($dr[2], 300) ?? '',
+                    clip_str($dr[3], 400) ?? '',
+                ]);
+            }
+
+            $docIns = $pdo->prepare('INSERT INTO episode_documents (episode_id, filename, rel_path, doc_role, doc_date, file_md5) VALUES (?, ?, ?, ?, ?, ?)');
+            foreach (($ep['documents'] ?? []) as $doc) {
+                $docIns->execute([
+                    $epId,
+                    clip_str((string)($doc['filename'] ?? ''), 250) ?? 'documento',
+                    clip_str((string)($doc['rel_path'] ?? ''), 490),
+                    clip_str((string)($doc['role'] ?? 'EVOLUCION'), 30) ?? 'EVOLUCION',
+                    normalize_db_date($doc['doc_date'] ?? null),
+                    clip_str(isset($doc['md5']) ? (string)$doc['md5'] : null, 32),
+                ]);
+            }
+        }
+
+        foreach (array_keys($touchedPatients) as $pid) {
+            PatientMatcher::recalculateReadmissionsForPatient($pdo, (int)$pid);
+        }
+
+        $pdo->prepare('UPDATE import_batches SET episodes_imported = ?, episodes_updated = ? WHERE id = ?')
+            ->execute([$imported, $updated, $batchId]);
+
+        if ($ownTx && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+        return ['imported' => $imported, 'updated' => $updated, 'patients_touched' => count($touchedPatients)];
+        } catch (Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    public static function reclassifyAllEpisodes(PDO $pdo): int
+    {
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+        $rules = self::loadKeywordRules($pdo);
+        $episodes = $pdo->query('SELECT id, clinical_excerpt, is_postoperative FROM episodes')->fetchAll();
+        $dxStmt = $pdo->prepare('SELECT id, raw_text FROM diagnoses WHERE episode_id = ?');
+        $updDx = $pdo->prepare('UPDATE diagnoses SET matched_categories = ?, matched_keywords = ? WHERE id = ?');
+        $updEp = $pdo->prepare('UPDATE episodes SET categories_cache = ?, keywords_cache = ?, is_cardiac_surgery = ?, is_postoperative = ? WHERE id = ?');
+
+        $count = 0;
+        foreach ($episodes as $ep) {
+            $dxStmt->execute([$ep['id']]);
+            $allCats = [];
+            $allKws = [];
+            $isCardiac = false;
+            foreach ($dxStmt->fetchAll() as $dx) {
+                [$cats, $kws, $card] = self::classifyDiagnosis($dx['raw_text'], $rules);
+                if ($card) $isCardiac = true;
+                foreach ($cats as $c) if (!in_array($c, $allCats, true)) $allCats[] = $c;
+                foreach ($kws as $k) if (!in_array($k, $allKws, true)) $allKws[] = $k;
+                $updDx->execute([
+                    clip_str(implode(', ', $cats), 300) ?? '',
+                    clip_str(implode(', ', $kws), 400) ?? '',
+                    $dx['id'],
+                ]);
+            }
+            if (!$isCardiac && !empty($ep['clinical_excerpt'])) {
+                [$cEx, $kEx, $cardEx] = self::classifyDiagnosis(
+                    mb_substr((string)$ep['clinical_excerpt'], 0, 3000, 'UTF-8'),
+                    array_values(array_filter($rules, fn($r) => !empty($r['is_cardiac_surgery'])))
+                );
+                if ($cardEx) {
+                    $isCardiac = true;
+                    if (!in_array('Cirugía Cardíaca', $allCats, true)) array_unshift($allCats, 'Cirugía Cardíaca');
+                    $allKws = array_values(array_unique(array_merge($allKws, $kEx)));
+                }
+            }
+            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true);
+            $updEp->execute([
+                clip_str(implode(', ', $allCats), 500) ?? '',
+                clip_str(implode(', ', $allKws), 500) ?? '',
+                $isCardiac ? 1 : 0,
+                $isPostop ? 1 : 0,
+                $ep['id'],
+            ]);
+            $count++;
+        }
+        if ($ownTx && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+        return $count;
+        } catch (Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    public static function mergePatients(PDO $pdo, int $keepId, int $mergeId): void
+    {
+        if ($keepId === $mergeId) return;
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare('UPDATE episodes SET patient_id = ? WHERE patient_id = ?')->execute([$keepId, $mergeId]);
+            $pdo->prepare('DELETE FROM patients WHERE id = ?')->execute([$mergeId]);
+            PatientMatcher::recalculateReadmissionsForPatient($pdo, $keepId);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
+        }
+    }
+}

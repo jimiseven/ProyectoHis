@@ -1,0 +1,15 @@
+# Runtime databases and local config (never push patient data or credentials)
+web_php/data/*.sqlite
+web_php/data/*.sqlite-wal
+web_php/data/*.sqlite-shm
+web_php/data/tmp_jobs/
+web_php/config/config.php
+
+# Python bytecode & cache
+__pycache__/
+*.pyc
+*.pyo
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

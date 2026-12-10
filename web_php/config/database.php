@@ -1,0 +1,211 @@
+<?php
+/**
+ * Conexión PDO a MySQL (cPanel) o SQLite (local).
+ */
+
+function get_app_config(): array
+{
+    $cfgPath = __DIR__ . '/config.php';
+    if (file_exists($cfgPath)) {
+        return require $cfgPath;
+    }
+    $examplePath = __DIR__ . '/config.example.php';
+    $cfg = require $examplePath;
+    // Si no se creó config.php aún, usar SQLite local por defecto para pruebas inmediatas
+    $cfg['driver'] = 'sqlite';
+    return $cfg;
+}
+
+function get_db(): PDO
+{
+    static $pdo = null;
+    if ($pdo !== null) {
+        return $pdo;
+    }
+    $cfg = get_app_config();
+    $driver = $cfg['driver'] ?? 'mysql';
+
+    if ($driver === 'sqlite') {
+        $sqlitePath = $cfg['sqlite_path'] ?? (__DIR__ . '/../data/uci_local.sqlite');
+        $dir = dirname($sqlitePath);
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new RuntimeException('No se pudo crear el directorio de datos SQLite: ' . $dir);
+        }
+        if ((file_exists($sqlitePath) && !is_writable($sqlitePath)) || (!file_exists($sqlitePath) && !is_writable($dir))) {
+            throw new RuntimeException('Sin permisos de escritura para SQLite en: ' . $sqlitePath . ' (ajusta permisos de la carpeta data/ a 0755 o 0775).');
+        }
+        $isNew = !file_exists($sqlitePath) || filesize($sqlitePath) === 0;
+        $pdo = new PDO('sqlite:' . $sqlitePath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $pdo->exec('PRAGMA foreign_keys = ON');
+        $pdo->exec('PRAGMA busy_timeout = 5000');
+        @$pdo->exec('PRAGMA journal_mode = WAL');
+        if ($isNew) {
+            init_sqlite_schema($pdo);
+        } else {
+            ensure_sqlite_indexes($pdo);
+        }
+        return $pdo;
+    }
+
+    $dsn = sprintf(
+        'mysql:host=%s;port=%s;dbname=%s;charset=%s',
+        $cfg['host'] ?? 'localhost',
+        $cfg['port'] ?? '3306',
+        $cfg['dbname'] ?? '',
+        $cfg['charset'] ?? 'utf8mb4'
+    );
+    try {
+        $pdo = new PDO($dsn, $cfg['username'] ?? '', $cfg['password'] ?? '', [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+    } catch (PDOException $e) {
+        throw new RuntimeException('No se pudo conectar a MySQL. Verifica config/config.php, que la base exista y que schema.sql haya sido importado.');
+    }
+    return $pdo;
+}
+
+function db_driver(): string
+{
+    $cfg = get_app_config();
+    return $cfg['driver'] ?? 'mysql';
+}
+
+function init_sqlite_schema(PDO $pdo): void
+{
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'admin',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS patients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_name TEXT NOT NULL,
+            phonetic_key TEXT NOT NULL,
+            document_id TEXT NULL,
+            sex TEXT NOT NULL DEFAULT 'UNKNOWN',
+            birth_year_est INTEGER NULL,
+            notes TEXT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS import_batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            episodes_imported INTEGER NOT NULL DEFAULT 0,
+            episodes_updated INTEGER NOT NULL DEFAULT 0,
+            uploaded_by TEXT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS episodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+            batch_id INTEGER NULL,
+            episode_key TEXT NOT NULL UNIQUE,
+            year INTEGER NULL,
+            month INTEGER NULL,
+            folder_paths TEXT NULL,
+            age_at_admission INTEGER NULL,
+            admission_date TEXT NULL,
+            discharge_date TEXT NULL,
+            los_days INTEGER NULL,
+            stay_status TEXT NOT NULL DEFAULT 'SIN_NOTA_ALTA',
+            is_postoperative INTEGER NOT NULL DEFAULT 0,
+            is_cardiac_surgery INTEGER NOT NULL DEFAULT 0,
+            origin_service TEXT NULL,
+            primary_diagnosis TEXT NULL,
+            categories_cache TEXT NULL,
+            keywords_cache TEXT NULL,
+            is_readmission INTEGER NOT NULL DEFAULT 0,
+            episode_sequence INTEGER NOT NULL DEFAULT 1,
+            days_since_prev_discharge INTEGER NULL,
+            needs_review INTEGER NOT NULL DEFAULT 0,
+            review_reasons TEXT NULL,
+            duplicate_files_skipped INTEGER NOT NULL DEFAULT 0,
+            clinical_excerpt TEXT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS diagnoses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+            phase TEXT NOT NULL,
+            raw_text TEXT NOT NULL,
+            matched_categories TEXT NULL,
+            matched_keywords TEXT NULL
+        );
+        CREATE TABLE IF NOT EXISTS episode_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            rel_path TEXT NULL,
+            doc_role TEXT NOT NULL,
+            doc_date TEXT NULL,
+            file_md5 TEXT NULL
+        );
+        CREATE TABLE IF NOT EXISTS keyword_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category_name TEXT NOT NULL UNIQUE,
+            is_cardiac_surgery INTEGER NOT NULL DEFAULT 0,
+            color TEXT NOT NULL DEFAULT '#2563eb',
+            keywords_text TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+    ");
+
+    // Usuario inicial: admin / uci2026
+    $hash = password_hash('uci2026', PASSWORD_DEFAULT);
+    $stmt = $pdo->prepare("INSERT OR IGNORE INTO users (username, password_hash, full_name, role) VALUES (?, ?, ?, ?)");
+    $stmt->execute(['admin', $hash, 'Administrador UCI', 'admin']);
+
+    $defaults = [
+        ['Cirugía Cardíaca', 1, '#dc2626', 'cirugia cardiaca, postoperatorio de cirugia cardiaca, revascularizacion miocardica, cambio valvular, reemplazo valvular, plastia valvular, cec, circulacion extracorporea, puente aortocoronario, bypass coronario, by pass coronario, bentall, diseccion aortica, valvula aortica, valvula mitral, protesis valvular, tumor intracardiaco, pericardiectomia, tetralogia de fallot, recambio valvular, estenosis aortica severa'],
+        ['Cardiovascular / Hemodinamia', 0, '#ea580c', 'infarto agudo de miocardio, iamcest, iamsest, sindrome coronario, enfermedad arterial coronaria, angioplastia, stent, insuficiencia cardiaca, fibrilacion auricular, taquicardia ventricular, bloqueo av, marcapasos, paro cardiorrespiratorio, hipertension arterial, crisis hipertensiva, edema agudo de pulmon, tromboembolismo pulmonar, shock cardiogenico'],
+        ['Sepsis / Infeccioso', 0, '#ca8a04', 'sepsis, shock septico, choque septico, neumonia, absceso, colangitis, celulitis, peritonitis, bacteriemia, klebsiella, pseudomona, tuberculosis, covid, sars-cov, infeccion urinaria, pielonefritis, meningitis'],
+        ['Neurológico / Neuroquirúrgico', 0, '#7c3aed', 'hematoma subdural, hematoma epidural, hemorragia subaracnoidea, hemorragia intraparenquimatosa, acv, accidente cerebrovascular, evento cerebrovascular, infarto cerebral, ictus, tce, traumatismo craneoencefalico, craneotomia, craniectomia, macroadenoma, estatus epileptico, convulsion, encefalopatia, tumor cerebral'],
+        ['Abdominal / Digestivo', 0, '#0d9488', 'pancreatitis, hemorragia digestiva, ulcera duodenal, ulcera gastrica, colecistitis, coledocolitiasis, ercp, cpre, laparotomia, laparostomia, obstruccion intestinal, isquemia mesenterica, insuficiencia hepatica, cirrosis, trombosis de vena porta'],
+        ['Respiratorio', 0, '#2563eb', 'insuficiencia respiratoria, sdra, distres respiratorio, epoc, asma bronquial, derrame pleural, neumotorax, hemotorax, ventilacion mecanica, traqueostomia, broncoaspiracion'],
+        ['Renal / Hidroelectrolítico', 0, '#0284c7', 'injuria renal, insuficiencia renal, enfermedad renal cronica, hemodialisis, sindrome uremico, trastorno hidroelectrolitico, hipokalemia, hiperkalemia, hiponatremia, hipernatremia, acidosis, alcalosis'],
+        ['Metabólico / Endocrino', 0, '#059669', 'cetoacidosis diabetica, estado hiperosmolar, diabetes mellitus, hipoglicemia, hiperglicemia, dislipidemia, obesidad'],
+        ['Trauma / Politraumatismo', 0, '#b45309', 'politraumatismo, policontuso, trauma cerrado, trauma abierto, trauma toracico, trauma abdominal, fractura, shock hipovolemico'],
+        ['Obstétrico / Ginecológico', 0, '#db2777', 'preeclampsia, eclampsia, sindrome de hellp, hemorragia obstetrica, atonia uterina, cesarea, histerectomia, puerperio'],
+        ['Postoperatorio General', 0, '#4f46e5', 'postoperatorio, post operatorio, posquirurgico, postquirurgico, post angioplastia, po inmediato, po mediato'],
+    ];
+    $ins = $pdo->prepare("INSERT OR IGNORE INTO keyword_rules (category_name, is_cardiac_surgery, color, keywords_text) VALUES (?, ?, ?, ?)");
+    foreach ($defaults as $row) {
+        $ins->execute($row);
+    }
+
+    ensure_sqlite_indexes($pdo);
+}
+
+function ensure_sqlite_indexes(PDO $pdo): void
+{
+    $hasIdx = $pdo->query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_ym' LIMIT 1")->fetchColumn();
+    if ($hasIdx) {
+        return;
+    }
+    $pdo->exec("
+        CREATE INDEX IF NOT EXISTS idx_phonetic ON patients(phonetic_key);
+        CREATE INDEX IF NOT EXISTS idx_doc_id ON patients(document_id);
+        CREATE INDEX IF NOT EXISTS idx_name ON patients(canonical_name);
+        CREATE INDEX IF NOT EXISTS idx_ym ON episodes(year, month);
+        CREATE INDEX IF NOT EXISTS idx_status ON episodes(stay_status);
+        CREATE INDEX IF NOT EXISTS idx_cardiac ON episodes(is_cardiac_surgery);
+        CREATE INDEX IF NOT EXISTS idx_readm ON episodes(is_readmission);
+        CREATE INDEX IF NOT EXISTS idx_review ON episodes(needs_review);
+        CREATE INDEX IF NOT EXISTS idx_adm_date ON episodes(admission_date);
+        CREATE INDEX IF NOT EXISTS idx_batch ON episodes(batch_id);
+        CREATE INDEX IF NOT EXISTS idx_phase ON diagnoses(phase);
+        CREATE INDEX IF NOT EXISTS idx_md5 ON episode_documents(file_md5);
+    ");
+}

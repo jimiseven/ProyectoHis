@@ -123,22 +123,37 @@ require __DIR__ . '/includes/header.php';
 
   <div class="grid-2">
     <div>
-      <h4>Diagnósticos de Ingreso</h4>
-      <ul>
-        <?php $hasAdm = false; foreach ($dxs as $d): if ($d['phase'] !== 'ADMISSION') continue; $hasAdm = true; ?>
-          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
-        <?php endforeach; if (!$hasAdm): ?><li class="sub">Sin diagnósticos de ingreso registrados</li><?php endif; ?>
-      </ul>
-    </div>
-    <div>
-      <h4>Diagnósticos de Egreso / Defunción</h4>
+      <h4>Diagnósticos de Egreso / Nota de Alta</h4>
       <ul>
         <?php $hasDis = false; foreach ($dxs as $d): if ($d['phase'] !== 'DISCHARGE') continue; $hasDis = true; ?>
           <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
         <?php endforeach; if (!$hasDis): ?><li class="sub">Sin diagnósticos de egreso registrados</li><?php endif; ?>
       </ul>
     </div>
+    <div>
+      <h4>Diagnósticos de Ingreso (Admisión)</h4>
+      <ul>
+        <?php $hasAdm = false; foreach ($dxs as $d): if ($d['phase'] !== 'ADMISSION') continue; $hasAdm = true; ?>
+          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
+        <?php endforeach; if (!$hasAdm): ?><li class="sub">Sin diagnósticos de ingreso registrados</li><?php endif; ?>
+      </ul>
+    </div>
   </div>
+
+  <?php if (!empty($ep['has_vasoactives']) || !empty($ep['has_antibiotics']) || !empty($ep['has_sedoanalgesia']) || !empty($ep['ventilation_mode']) || !empty($ep['indications_count'])): ?>
+  <div class="filter-box" style="margin-top:10px;">
+    <div class="filter-box-title">Terapias e Indicaciones Registradas (<?= (int)($ep['indications_count'] ?? 0) ?> hojas de indicaciones)</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;font-size:0.86rem;">
+      <div><strong>Soporte Ventilatorio:</strong> <?= h($ep['ventilation_mode'] ?: 'No registrado') ?></div>
+      <div><strong>Vasoactivos:</strong> <?= h($ep['vasoactives_list'] ?: 'Ninguno') ?></div>
+      <div><strong>Antibióticos:</strong> <?= h($ep['antibiotics_list'] ?: 'Ninguno') ?></div>
+      <div><strong>Sedoanalgesia:</strong> <?= h($ep['sedoanalgesia_list'] ?: 'Ninguno') ?></div>
+    </div>
+    <?php if (!empty($ep['therapies_summary'])): ?>
+      <div class="sub" style="margin-top:6px;font-size:0.8rem;"><?= h($ep['therapies_summary']) ?></div>
+    <?php endif; ?>
+  </div>
+  <?php endif; ?>
 
   <?php if ($docs): ?>
     <details style="margin-top:10px;">

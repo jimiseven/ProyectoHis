@@ -172,7 +172,7 @@ require __DIR__ . '/includes/header.php';
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
     <div>
       <h3 style="margin:0;">1. Todas las Patologías / Diagnósticos Tomados en Cuenta (<?= count($rankedDx) ?>)</h3>
-      <div class="sub">Basado en los 3 primeros diagnósticos de la Nota de Admisión agrupados por patología principal (máx. 1 por mes/paciente).</div>
+      <div class="sub">Prioriza los diagnósticos de la Nota de Alta / Egreso (respaldo de Admisión) agrupados por patología principal (máx. 1 por mes/paciente).</div>
     </div>
     <input type="text" id="filterDxInput" placeholder="Filtrar diagnóstico en esta lista..." style="max-width:280px;" oninput="filterDxRows(this.value)">
     <?php
@@ -226,7 +226,7 @@ require __DIR__ . '/includes/header.php';
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
     <div>
       <h3 style="margin:0;">2. Pacientes Tomados en Cuenta — Sin Repetir (<?= count($patientsList) ?>)</h3>
-      <div class="sub">Cada paciente aparece una sola vez con sus patologías principales consideradas (primeros 3 de admisión, máximo 1 vez por mes por paciente).</div>
+      <div class="sub">Cada paciente aparece una sola vez con sus patologías principales consideradas (priorizando Nota de Alta / Egreso, máximo 1 vez por mes por paciente).</div>
     </div>
     <form method="get" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <?php foreach ($_GET as $gk => $gv): if ($gk === 'sort' || $gk === 'export' || is_array($gv)) continue; ?>

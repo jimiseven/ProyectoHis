@@ -45,14 +45,18 @@ $losMin = (isset($_GET['los_min']) && trim((string)$_GET['los_min']) !== '' && i
 $losMax = (isset($_GET['los_max']) && trim((string)$_GET['los_max']) !== '' && is_numeric($_GET['los_max']))
     ? (string)max(0, (int)$_GET['los_max']) : '';
 $originService = trim((string)($_GET['origin_service'] ?? ''));
+$hasAlta = trim((string)($_GET['has_alta'] ?? ''));
+$therapy = trim((string)($_GET['therapy'] ?? ''));
 $extraEpFilters = [
     'age_min' => $ageMin,
     'age_max' => $ageMax,
     'los_min' => $losMin,
     'los_max' => $losMax,
     'origin_service' => $originService,
+    'has_alta' => $hasAlta,
+    'therapy' => $therapy,
 ];
-$hasExtraEpFilters = ($ageMin !== '' || $ageMax !== '' || $losMin !== '' || $losMax !== '' || $originService !== '');
+$hasExtraEpFilters = ($ageMin !== '' || $ageMax !== '' || $losMin !== '' || $losMax !== '' || $originService !== '' || $hasAlta !== '' || $therapy !== '');
 $pidsRaw = trim((string)($_GET['pids'] ?? ''));
 $pidFilter = [];
 if ($pidsRaw !== '') {
@@ -123,11 +127,13 @@ $sql = "
     SELECT p.id AS p_id, p.canonical_name, p.document_id, p.sex, p.birth_year_est,
            e.id AS ep_id, e.year, e.month, e.admission_date, e.discharge_date, e.los_days,
            e.stay_status, e.is_cardiac_surgery, e.is_postoperative, e.age_at_admission, e.origin_service,
+           e.has_formal_alta, e.has_vasoactives, e.vasoactives_list, e.has_antibiotics, e.antibiotics_list,
+           e.has_sedoanalgesia, e.sedoanalgesia_list, e.has_mechanical_vent, e.ventilation_mode, e.therapies_summary,
            e.primary_diagnosis, e.categories_cache, e.keywords_cache, e.clinical_excerpt
     FROM patients p
     $joinType episodes e ON $epJoinCond
     $wherePidSql
-    ORDER BY p.id ASC, COALESCE(e.admission_date, '1900-01-01') ASC, e.id ASC
+    ORDER BY p.id ASC, COALESCE(e.discharge_date, e.admission_date, '1900-01-01') ASC, e.id ASC
 ";
 $st = $pdo->prepare($sql);
 $st->execute($sqlParams);
@@ -163,6 +169,15 @@ while ($r = $st->fetch()) {
             'categories' => [],
             'dx_texts' => [],
             'last_primary_dx' => null,
+            'has_formal_alta' => false,
+            'has_vaso' => false,
+            'has_abx' => false,
+            'has_sedo' => false,
+            'has_vmi' => false,
+            'vaso_items' => [],
+            'abx_items' => [],
+            'sedo_items' => [],
+            'vent_modes' => [],
         ];
     }
 
@@ -184,7 +199,7 @@ while ($r = $st->fetch()) {
 
     $epLosDays = compute_episode_los_days($r['admission_date'] ?? null, $r['discharge_date'] ?? null, $r['los_days'] ?? null);
     $ym = ($r['year'] && $r['month']) ? sprintf('%04d-%02d', (int)$r['year'], (int)$r['month']) : null;
-    $epSortDate = !empty($r['admission_date']) ? (string)$r['admission_date'] : ($ym ? $ym . '-01' : '0000-00-00');
+    $epSortDate = !empty($r['discharge_date']) ? (string)$r['discharge_date'] : (!empty($r['admission_date']) ? (string)$r['admission_date'] : ($ym ? $ym . '-01' : '0000-00-00'));
     if ($g['total_episodes'] === 1 || strcmp($epSortDate, $g['last_admission_sort']) >= 0) {
         $g['last_admission_sort'] = $epSortDate;
         $g['last_admission'] = $r['admission_date'] ?: null;
@@ -195,6 +210,15 @@ while ($r = $st->fetch()) {
             $g['last_primary_dx'] = $r['primary_diagnosis'];
         }
     }
+    if (!empty($r['has_formal_alta'])) $g['has_formal_alta'] = true;
+    if (!empty($r['has_vasoactives'])) $g['has_vaso'] = true;
+    if (!empty($r['has_antibiotics'])) $g['has_abx'] = true;
+    if (!empty($r['has_sedoanalgesia'])) $g['has_sedo'] = true;
+    if (!empty($r['has_mechanical_vent'])) $g['has_vmi'] = true;
+    foreach (explode(',', (string)($r['vasoactives_list'] ?? '')) as $vi) { $vi = trim($vi); if ($vi !== '') $g['vaso_items'][$vi] = true; }
+    foreach (explode(',', (string)($r['antibiotics_list'] ?? '')) as $ai) { $ai = trim($ai); if ($ai !== '') $g['abx_items'][$ai] = true; }
+    foreach (explode(',', (string)($r['sedoanalgesia_list'] ?? '')) as $si) { $si = trim($si); if ($si !== '') $g['sedo_items'][$si] = true; }
+    if (!empty($r['ventilation_mode'])) $g['vent_modes'][(string)$r['ventilation_mode']] = true;
 
     if ($epLosDays !== null) {
         $g['total_los_days'] = ($g['total_los_days'] ?? 0) + $epLosDays;
@@ -222,6 +246,9 @@ while ($r = $st->fetch()) {
     }
     if (!empty($r['keywords_cache'])) {
         $g['dx_texts'][] = (string)$r['keywords_cache'];
+    }
+    if (!empty($r['therapies_summary'])) {
+        $g['dx_texts'][] = (string)$r['therapies_summary'];
     }
     if ($q !== '') {
         foreach ($allEpDx[(int)$r['ep_id']] ?? [] as $dTxt) {
@@ -312,6 +339,8 @@ $filterMeta = describe_active_filters([
     'los_min' => $losMin,
     'los_max' => $losMax,
     'origin_service' => $originService,
+    'has_alta' => $hasAlta,
+    'therapy' => $therapy,
 ], $_GET, 'patients.php');
 $filterSummary = $filterMeta['summary'];
 $filterChips = $filterMeta['chips'];
@@ -340,12 +369,18 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
         'Días Estadía UTI (Total)',
         'Días Último Ingreso',
         'Fallecido',
+        'Nota Alta Formal',
+        'Soporte Ventilatorio',
+        'Vasoactivos',
+        'Antibióticos',
+        'Sedoanalgesia',
         'Alertas / Categorías',
         'Último Diagnóstico Principal',
     ];
     $exportRows = [];
     foreach ($patients as $idx => $p) {
         $lastAdm = $p['last_admission'] ?: ($p['last_admission_ym'] ?: '');
+        $ventStr = $p['vent_modes'] ? implode(' / ', array_keys($p['vent_modes'])) : ($p['has_vmi'] ? 'VMI' : '');
         $exportRows[] = [
             $idx + 1,
             $p['id'],
@@ -360,6 +395,11 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
             $p['total_los_days'] !== null ? $p['total_los_days'] : '',
             $p['last_los_days'] !== null ? $p['last_los_days'] : '',
             $p['has_death'] ? 'SI' : 'NO',
+            $p['has_formal_alta'] ? 'SI' : 'Pendiente',
+            $ventStr,
+            implode(', ', array_keys($p['vaso_items'])),
+            implode(', ', array_keys($p['abx_items'])),
+            implode(', ', array_keys($p['sedo_items'])),
             $p['alerts_text'],
             $p['last_primary_dx'] ?: '',
         ];
@@ -375,7 +415,7 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
             'reporte_pacientes_uci' . $fileSuffix . '.xlsx',
             $headers,
             $exportRows,
-            [6, 12, 36, 15, 10, 8, 12, 13, 15, 15, 22, 19, 11, 42, 46],
+            [6, 12, 36, 15, 10, 8, 12, 13, 15, 15, 22, 19, 11, 15, 24, 28, 30, 26, 42, 46],
             $banner
         );
     }
@@ -514,6 +554,22 @@ $patAdvOpen = ($onlyRepeats || $sortMode !== 'episodes_desc' || $hasExtraEpFilte
             <?php endforeach; ?>
           </select>
         </div>
+        <div class="field" style="min-width:150px;">
+          <label>Control de Alta</label>
+          <select name="has_alta">
+            <option value="">Todas</option>
+            <option value="formal" <?= $hasAlta === 'formal' ? 'selected' : '' ?>>Con Nota de Alta</option>
+            <option value="pending" <?= $hasAlta === 'pending' ? 'selected' : '' ?>>Sin Nota de Alta</option>
+          </select>
+        </div>
+        <div class="field" style="min-width:190px;">
+          <label>Terapia / Soporte UTI</label>
+          <select name="therapy">
+            <?php foreach (therapy_filter_options() as $thVal => $thLbl): ?>
+              <option value="<?= h($thVal) ?>" <?= $therapy === $thVal ? 'selected' : '' ?>><?= h($thLbl) ?></option>
+            <?php endforeach; ?>
+          </select>
+        </div>
         <div class="field">
           <label>Ordenar reporte por</label>
           <select name="sort">
@@ -611,6 +667,21 @@ $patAdvOpen = ($onlyRepeats || $sortMode !== 'episodes_desc' || $hasExtraEpFilte
               <td style="max-width:260px;">
                 <?php if ($p['has_death']): ?>
                   <span class="badge badge-red">Fallecido</span>
+                <?php endif; ?>
+                <?php if ($p['has_vaso']): ?>
+                  <span class="badge badge-amber" title="<?= h(implode(', ', array_keys($p['vaso_items']))) ?>">Vaso.</span>
+                <?php endif; ?>
+                <?php if ($p['has_vmi']): ?>
+                  <span class="badge badge-blue" title="<?= h(implode(' / ', array_keys($p['vent_modes']))) ?>">VMI</span>
+                <?php endif; ?>
+                <?php if ($p['has_abx']): ?>
+                  <span class="badge badge-teal" title="<?= h(implode(', ', array_keys($p['abx_items']))) ?>">Abx</span>
+                <?php endif; ?>
+                <?php if ($p['has_sedo']): ?>
+                  <span class="badge badge-purple" title="<?= h(implode(', ', array_keys($p['sedo_items']))) ?>">Sedo.</span>
+                <?php endif; ?>
+                <?php if (!$p['has_formal_alta'] && !$p['has_death']): ?>
+                  <span class="badge badge-slate">Sin Alta</span>
                 <?php endif; ?>
                 <?php foreach ($p['categories_list'] as $catName):
                   $cHex = $categoryColors[$catName] ?? '#334155';

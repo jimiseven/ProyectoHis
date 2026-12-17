@@ -315,5 +315,100 @@ assert($afPos !== false && $mcPos !== false && $afPos < $mcPos, 'OOXML invalido:
 assert(str_contains($sheetXml, '<dimension ') && str_contains($sheetXml, '<sheetFormatPr '));
 assert(str_contains($stylesXml, '<cellStyles ') && str_contains($wbXml, '<bookViews>'));
 
+// 10. Pruebas v2: Control por Nota de Alta, migración SQLite legacy, prioridad DISCHARGE y filtros de terapias
+$v2Cases = [[
+    'episode_key' => '2025/12/TEST_V2_ALTA_ENE',
+    'year' => 2025,
+    'month' => 12,
+    'patient_name' => 'ROBERTO ALTA ENERO',
+    'age_years' => 61,
+    'sex' => 'M',
+    'origin_service' => 'Emergencias',
+    'is_postoperative' => false,
+    'admission_date' => '2025-12-28',
+    'discharge_date' => '2026-01-05',
+    'los_days' => 8,
+    'stay_status' => 'ALTA_UCI',
+    'has_formal_alta' => true,
+    'primary_diagnosis' => 'SEPSIS ABDOMINAL RESUELTA',
+    'admission_diagnoses' => ['INSUFICIENCIA RESPIRATORIA AGUDA'],
+    'discharge_diagnoses' => ['SEPSIS ABDOMINAL RESUELTA', 'NEUMONIA INTRAHOSPITALARIA'],
+    'has_vasoactives' => true,
+    'vasoactives_list' => 'Noradrenalina',
+    'has_antibiotics' => true,
+    'antibiotics_list' => 'Meropenem, Vancomicina',
+    'has_sedoanalgesia' => true,
+    'sedoanalgesia_list' => 'Fentanilo',
+    'has_mechanical_vent' => true,
+    'ventilation_mode' => 'VMI (Ventilación Mecánica Invasiva)',
+    'indications_count' => 4,
+    'therapies_summary' => 'VMI | Vasoactivos: Noradrenalina | ATB: Meropenem, Vancomicina | Sedo: Fentanilo',
+], [
+    'episode_key' => '2026/01/TEST_V2_SIN_ALTA',
+    'year' => 2026,
+    'month' => 1,
+    'patient_name' => 'SOFIA PENDIENTE ALTA',
+    'age_years' => 48,
+    'sex' => 'F',
+    'origin_service' => 'Salas de Internación',
+    'admission_date' => '2026-01-10',
+    'discharge_date' => null,
+    'los_days' => 2,
+    'stay_status' => 'SIN_ALTA_REGISTRADA',
+    'has_formal_alta' => false,
+    'primary_diagnosis' => 'CRISIS HIPERTENSIVA',
+    'admission_diagnoses' => ['CRISIS HIPERTENSIVA'],
+    'discharge_diagnoses' => [],
+]];
+Importer::importEpisodes($pdo, $v2Cases, 'test_v2', 'JSON_MANUAL', 'admin');
+
+// A1: Alta en 2026-01-05 contabiliza el episodio en year=2026, month=1
+$epV2Alta = $pdo->query("SELECT year, month, admission_year, admission_month, discharge_year, discharge_month, has_formal_alta, has_vasoactives FROM episodes WHERE episode_key='2025/12/TEST_V2_ALTA_ENE'")->fetch();
+assert((int)$epV2Alta['year'] === 2026 && (int)$epV2Alta['month'] === 1, 'Alta de enero debe contabilizarse en 2026-01');
+assert((int)$epV2Alta['admission_year'] === 2025 && (int)$epV2Alta['admission_month'] === 12);
+assert((int)$epV2Alta['discharge_year'] === 2026 && (int)$epV2Alta['discharge_month'] === 1);
+assert((int)$epV2Alta['has_formal_alta'] === 1 && (int)$epV2Alta['has_vasoactives'] === 1);
+
+// A2: Diagnóstico de Alta prevalece sobre Admisión en stats de 2026-01
+$bJan26 = build_dashboard_filters(['year' => '2026', 'month' => '1', 'has_alta' => 'formal', 'therapy' => 'vasoactives']);
+$epsJan26 = fetch_filtered_episodes($pdo, $bJan26['whereSql'], $bJan26['params'], $bJan26['kw_info'], $bJan26['filters']);
+assert(count($epsJan26) === 1 && $epsJan26[0]['canonical_name'] === 'ROBERTO ALTA ENERO');
+$stJan26 = compute_diagnosis_stats($pdo, $epsJan26, $bJan26['whereSql'], $bJan26['params'], $bJan26['kw_info']);
+$janDxNames = array_column($stJan26['ranked_dx'], 'dx');
+assert(in_array('SEPSIS ABDOMINAL', $janDxNames, true) || in_array('SEPSIS', $janDxNames, true), 'Debe tomar diagnostico de DISCHARGE');
+assert(!in_array('INSUFICIENCIA RESPIRATORIA AGUDA', $janDxNames, true), 'Admision no debe sobreescribir cuando existe Nota de Alta');
+assert(($stJan26['therapy_stats']['formal_alta']['count'] ?? 0) === 1);
+assert(($stJan26['therapy_stats']['vasoactives']['count'] ?? 0) === 1);
+assert(($stJan26['therapy_stats']['antibiotics']['count'] ?? 0) === 1);
+assert(($stJan26['therapy_stats']['ventilation']['count'] ?? 0) === 1);
+
+// Filtro sin nota de alta formal
+$bPend = build_dashboard_filters(['year' => '2026', 'month' => '1', 'has_alta' => 'pending']);
+$epsPend = fetch_filtered_episodes($pdo, $bPend['whereSql'], $bPend['params'], $bPend['kw_info'], $bPend['filters']);
+assert(count($epsPend) === 1 && $epsPend[0]['canonical_name'] === 'SOFIA PENDIENTE ALTA');
+
+// A3: PHP ClinicalParser::extractDocTherapies con negación clínica y detección positiva
+$thPhpNeg = ClinicalParser::extractDocTherapies('Paciente sin requerimiento de vasoactivos, sin ventilacion mecanica.');
+assert(empty($thPhpNeg['vasoactives']) && (int)$thPhpNeg['vent_tier'] !== 4);
+$thPhpPos = ClinicalParser::extractDocTherapies('VMI ACV, Noradrenalina BIC, Meropenem 1g EV, Fentanilo perfusion.');
+assert(in_array('Noradrenalina', $thPhpPos['vasoactives'], true));
+assert(in_array('Meropenem', $thPhpPos['antibiotics'], true));
+assert(in_array('Fentanilo', $thPhpPos['sedoanalgesia'], true));
+assert((int)$thPhpPos['vent_tier'] === 4);
+
+// Migración automática de esquema SQLite v1 -> v2
+$legacyDb = sys_get_temp_dir() . '/uci_legacy_' . bin2hex(random_bytes(4)) . '.sqlite';
+$legacyPdo = new PDO('sqlite:' . $legacyDb);
+$legacyPdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$legacyPdo->exec('CREATE TABLE patients (id INTEGER PRIMARY KEY AUTOINCREMENT, normalized_name TEXT UNIQUE, canonical_name TEXT, phonetic_key TEXT, document_id TEXT)');
+$legacyPdo->exec('CREATE TABLE episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_key TEXT UNIQUE, patient_id INTEGER, year INTEGER, month INTEGER, stay_status TEXT, is_cardiac_surgery INTEGER DEFAULT 0, is_readmission INTEGER DEFAULT 0, needs_review INTEGER DEFAULT 0, admission_date TEXT, batch_id INTEGER)');
+$legacyPdo->exec('CREATE TABLE diagnoses (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER, phase TEXT, normalized_dx TEXT, category TEXT)');
+$legacyPdo->exec('CREATE TABLE episode_documents (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER, file_md5 TEXT)');
+ensure_sqlite_indexes($legacyPdo);
+$colsLegacy = array_column($legacyPdo->query('PRAGMA table_info(episodes)')->fetchAll(), 'name');
+assert(in_array('has_formal_alta', $colsLegacy, true) && in_array('has_vasoactives', $colsLegacy, true) && in_array('therapies_summary', $colsLegacy, true));
+$legacyPdo = null;
+@unlink($legacyDb);
+
 @unlink($tmpDb);
 echo "ALL PHP E2E TESTS PASSED!\n";

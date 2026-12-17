@@ -404,6 +404,19 @@ function classify_shock_types(string $text): array
     return $out;
 }
 
+function therapy_filter_options(): array
+{
+    return [
+        'vasoactives' => 'Con Vasoactivos',
+        'antibiotics' => 'Con Antibióticos',
+        'sedoanalgesia' => 'Con Sedoanalgesia',
+        'vent_any' => 'Con Ventilación Mecánica (VMI / VMNI / CNAF)',
+        'vent_vmi' => 'Ventilación Mecánica Invasiva (VMI)',
+        'vent_vmni' => 'VMNI / CPAP / BiPAP',
+        'vent_cnaf' => 'Cánula Nasal Alto Flujo (CNAF)',
+    ];
+}
+
 function origin_service_options(): array
 {
     return [
@@ -523,6 +536,32 @@ function episode_matches_extra_filters(array $ep, array $filters): bool
     $originFilter = trim((string)($filters['origin_service'] ?? ''));
     if ($originFilter !== '') {
         if (normalize_origin_service($ep['origin_service'] ?? null) !== $originFilter) {
+            return false;
+        }
+    }
+
+    $hasAltaFilter = trim((string)($filters['has_alta'] ?? ''));
+    if ($hasAltaFilter === 'formal' && empty($ep['has_formal_alta'])) {
+        return false;
+    }
+    if ($hasAltaFilter === 'pending' && !empty($ep['has_formal_alta'])) {
+        return false;
+    }
+
+    $therapyFilter = trim((string)($filters['therapy'] ?? ''));
+    if ($therapyFilter !== '') {
+        $vMode = (string)($ep['ventilation_mode'] ?? '');
+        $matchTherapy = match ($therapyFilter) {
+            'vasoactives' => !empty($ep['has_vasoactives']),
+            'antibiotics' => !empty($ep['has_antibiotics']),
+            'sedoanalgesia' => !empty($ep['has_sedoanalgesia']),
+            'vent_any' => !empty($ep['has_mechanical_vent']),
+            'vent_vmi' => str_starts_with($vMode, 'VMI'),
+            'vent_vmni' => str_starts_with($vMode, 'VMNI'),
+            'vent_cnaf' => str_contains($vMode, 'CNAF'),
+            default => true,
+        };
+        if (!$matchTherapy) {
             return false;
         }
     }

@@ -31,17 +31,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $disDx = array_values(array_filter(array_map('trim', preg_split('/\R/', (string)($_POST['discharge_dx'] ?? '')) ?: [])));
     $primaryDx = clip_str((string)($_POST['primary_diagnosis'] ?? ''), 500) ?? clip_str($disDx[0] ?? ($admDx[0] ?? null), 500);
 
+    $newStatus = normalize_stay_status($_POST['stay_status'] ?? $ep['stay_status']);
+    $admY = $admDate ? (int)substr($admDate, 0, 4) : ($ep['admission_year'] ?? $ep['year']);
+    $admM = $admDate ? (int)substr($admDate, 5, 2) : ($ep['admission_month'] ?? $ep['month']);
+    $disY = $disDate ? (int)substr($disDate, 0, 4) : null;
+    $disM = $disDate ? (int)substr($disDate, 5, 2) : null;
+    $axisY = $disY ?? $admY;
+    $axisM = $disM ?? $admM;
+    $hasFormal = in_array($newStatus, ['ALTA_UCI', 'ALTA_SOLICITADA', 'DEFUNCION', 'TRASLADO'], true) ? 1 : 0;
+
     $upd = $pdo->prepare(
-        'UPDATE episodes SET year=?, month=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, is_postoperative=?, origin_service=?, primary_diagnosis=?, needs_review=?, review_reasons=? WHERE id=?'
+        'UPDATE episodes SET year=?, month=?, admission_year=?, admission_month=?, discharge_year=?, discharge_month=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, has_formal_alta=?, is_postoperative=?, origin_service=?, primary_diagnosis=?, needs_review=?, review_reasons=? WHERE id=?'
     );
     $upd->execute([
-        $admDate ? (int)substr($admDate, 0, 4) : $ep['year'],
-        $admDate ? (int)substr($admDate, 5, 2) : $ep['month'],
+        $axisY,
+        $axisM,
+        $admY,
+        $admM,
+        $disY,
+        $disM,
         $_POST['age_at_admission'] !== '' ? (int)$_POST['age_at_admission'] : null,
         $admDate,
         $disDate,
         $los,
-        normalize_stay_status($_POST['stay_status'] ?? $ep['stay_status']),
+        $newStatus,
+        $hasFormal,
         !empty($_POST['is_postoperative']) ? 1 : 0,
         clip_str((string)($_POST['origin_service'] ?? ''), 120),
         $primaryDx,

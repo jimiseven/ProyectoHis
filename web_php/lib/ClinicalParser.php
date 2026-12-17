@@ -335,6 +335,149 @@ class ClinicalParser
         return array_values(array_unique($diagnoses));
     }
 
+    private static function extractSplitDiagnoses(string $text): array
+    {
+        $admDx = [];
+        $disDx = [];
+        $mode = null;
+        foreach (preg_split('/\R/', $text) ?: [] as $rawLn) {
+            $ln = trim($rawLn);
+            if ($ln === '') continue;
+            $up = norm_upper($ln);
+            if (self::isDiagHeader($up)) {
+                if (preg_match('/\b(EGRESO|ALTA|DEFUNCION|FINALES)\b/', $up)) {
+                    $mode = 'DIS';
+                } elseif (preg_match('/\b(INGRESO|ADMISION)\b/', $up)) {
+                    $mode = 'ADM';
+                } else {
+                    $mode = null;
+                }
+                continue;
+            }
+            if ($mode !== null) {
+                if (preg_match('/^(?:(?:[IVX]+|\d+)\s*[\.\-\)]+\s*)?(?:PROBLEMAS\s+ACTIVOS|PROBLEMAS\s+ESPECIFICOS|LABORATORIO|EXAMENES|GASOMETRIA|ELECTROCARDIOGRAMA|REVISION\s+POR\s+SISTEMAS|PLAN\b|INDICACIONES|CONDUCTA|TRATAMIENTO|MEDICACION|DR\.|DRA\.|EVOLUCION|RESUMEN|INTERCONSULTA|MOTIVO\s+DE\s+INTERNACION|ESTADO\s+INICIAL|DIAS\s+DE\s+INTERNACION|SERVICIO\s+QUE\s+REALIZARA)/', $up)) {
+                    $mode = null;
+                    continue;
+                }
+                if (mb_strlen($ln, 'UTF-8') > 500 && !preg_match('/^(\d+[\.\)\-]|[•●\-*])/', $ln)) {
+                    $mode = null;
+                    continue;
+                }
+                if (preg_match('/^(?:PACIENTE\s+(?:CON|QUE|DE)|SE\s+DECLARA|SE\s+REALIZA|ACTUALMENTE|AL\s+MOMENTO)\b/', $up) && mb_strlen($ln, 'UTF-8') > 100) {
+                    $mode = null;
+                    continue;
+                }
+                $cleaned = trim(preg_replace('/^(?:\d+[\.\)\-\s]+|[•●\-*]+\s*)/u', '', $ln) ?? $ln);
+                $cleaned = trim((string)(preg_replace('/\s+/', ' ', $cleaned) ?? $cleaned));
+                if (mb_strlen($cleaned, 'UTF-8') >= 3) {
+                    if ($mode === 'DIS' && count($disDx) < 20 && !in_array($cleaned, $disDx, true)) {
+                        $disDx[] = $cleaned;
+                    } elseif ($mode === 'ADM' && count($admDx) < 20 && !in_array($cleaned, $admDx, true)) {
+                        $admDx[] = $cleaned;
+                    }
+                }
+            }
+        }
+        return [$admDx, $disDx];
+    }
+
+    public static function extractDocTherapies(string $text): array
+    {
+        $low = norm_lower($text);
+        $cleanLow = (string)preg_replace(
+            '/\b(?:sin\s+(?:requerimiento\s+de\s+|necesidad\s+de\s+|apoyo\s+de\s+|soporte\s+de\s+|uso\s+de\s+)?|no\s+(?:requiere|requirio|recibe|recibio|usa|utiliza|presenta|precisa)\s+|niega\s+|libre\s+de\s+|destete\s+de\s+|se\s+(?:suspende|retira|descontinua)\s+)(?:[a-z]+\s+){0,2}(?:vasoactivos?|vasopresores?|aminas|noradrenalina|norepinefrina|adrenalina|epinefrina|dobutamina|dopamina|vasopresina|milrinona|nitroglicerina|nitroprusiato|fenilefrina|levosimendan|antibioticos?|sedoanalgesia|sedacion|ventilacion\s+mecanica(?:\s+invasiva|\s+no\s+invasiva)?|vmi|vmni|cpap|bipap|iot|tot)\b/',
+            ' ',
+            $low
+        );
+
+        $vasoRules = [
+            'Noradrenalina' => '/\b(?:noradrenalina|norepinefrina)\b/',
+            'Adrenalina' => '/\b(?:adrenalina|epinefrina)\b/',
+            'Dobutamina' => '/\bdobutamina\b/',
+            'Dopamina' => '/\bdopamina\b/',
+            'Vasopresina' => '/\bvasopresina\b/',
+            'Milrinona' => '/\bmilrinona\b/',
+            'Nitroglicerina' => '/\bnitroglicerina\b/',
+            'Nitroprusiato' => '/\bnitroprusiato\b/',
+            'Fenilefrina' => '/\bfenilefrina\b/',
+            'Levosimendán' => '/\blevosimendan\b/',
+        ];
+        $abxRules = [
+            'Meropenem' => '/\bmeropenem\b/',
+            'Vancomicina' => '/\bvancomicina\b/',
+            'Piperacilina/Tazobactam' => '/\b(?:piperacilina|piperalizina|piperacina)(?:\s*[\/+\-y]?\s*tazobactam)?\b/',
+            'Ceftriaxona' => '/\bceftriaxona\b/',
+            'Cefazolina' => '/\bcefazolina\b/',
+            'Cefepime' => '/\bcefepim[ea]?\b/',
+            'Ceftazidima' => '/\bceftazidima\b/',
+            'Cefotaxima' => '/\bcefotaxima\b/',
+            'Amikacina' => '/\bamikacina\b/',
+            'Gentamicina' => '/\bgentamicina\b/',
+            'Imipenem' => '/\bimipenem\b/',
+            'Ertapenem' => '/\bertapenem\b/',
+            'Linezolid' => '/\blinezolid\b/',
+            'Colistina' => '/\bcolistin[a]?\b/',
+            'Tigeciclina' => '/\btigeciclina\b/',
+            'Amoxicilina/Sulbactam' => '/\bamoxicilina(?:\s*[+\-\/–—]*\s*(?:sulbactam|acido\s+clavulanico))?\b/',
+            'Ampicilina/Sulbactam' => '/\b(?:ampicilina\s*[+\-\/–—]*\s*sulbactam|sultamicilina)\b/',
+            'Metronidazol' => '/\b(?:metronidazol|metronac)\b/',
+            'Clindamicina' => '/\bclindamicina\b/',
+            'Ciprofloxacina' => '/\bciprofloxacina\b/',
+            'Levofloxacina' => '/\blevofloxacina\b/',
+            'Azitromicina' => '/\bazitromicina\b/',
+            'TMP/SMX' => '/\b(?:cotrimoxazol|trimetoprim|bactrim)\b/',
+            'Fluconazol' => '/\bfluconazol\b/',
+            'Anfotericina B' => '/\banfotericina\b/',
+            'Caspofungina' => '/\bcaspofungina\b/',
+            'Aciclovir' => '/\baciclovir\b/',
+        ];
+        $sedoRules = [
+            'Fentanilo' => '/\b(?:fentanyl|fentanilo|fentanil)\b/',
+            'Midazolam' => '/\b(?:midazolam|midazolan)\b/',
+            'Propofol' => '/\bpropofol\b/',
+            'Dexmedetomidina' => '/\b(?:dexmedetomidina|precedex)\b/',
+            'Morfina' => '/\bmorfina\b/',
+            'Remifentanilo' => '/\bremifentanil[oa]?\b/',
+            'Ketamina' => '/\bketamina\b/',
+            'Tramadol' => '/\btramadol\b/',
+            'Rocuronio' => '/\b(?:rocuronio|esmeron)\b/',
+            'Atracurio' => '/\batracurio\b/',
+            'Vecuronio' => '/\bvecuronio\b/',
+            'Haloperidol' => '/\bhaloperidol\b/',
+        ];
+
+        $vaso = [];
+        foreach ($vasoRules as $name => $rx) if (preg_match($rx, $cleanLow)) $vaso[] = $name;
+        $abx = [];
+        foreach ($abxRules as $name => $rx) if (preg_match($rx, $cleanLow)) $abx[] = $name;
+        $sedo = [];
+        foreach ($sedoRules as $name => $rx) if (preg_match($rx, $cleanLow)) $sedo[] = $name;
+
+        $ventTier = 0;
+        $ventLabel = 'Aire Ambiente / Sin soporte';
+        if (preg_match('/\b(ventilacion\s+mecanica(?:\s+invasiva)?|vmi\b|modo\s+(?:vcv|pcv|psv|simv|prvc|asistido\s+controlado)|tubo\s+orotraqueal|\btot\b|\biot\b|intubaci[oó]n\s+orotraqueal|tubo\s+en\s+t|peep\s*:?\s*\d+|asistencia\s+respiratoria\s+mecanica|con\s+ventilador\s+mecanico|bajo\s+ventilacion\s+mecanica)\b/', $cleanLow)) {
+            $ventTier = 4;
+            $ventLabel = 'VMI (Ventilación Mecánica Invasiva)';
+        } elseif (preg_match('/\b(vmni|cpap|bipap|ventilacion\s+(?:no\s+invasiva|mecanica\s+no\s+invasiva))\b/', $cleanLow)) {
+            $ventTier = 3;
+            $ventLabel = 'VMNI / CPAP / BiPAP';
+        } elseif (preg_match('/\b(canula\s+nasal\s+de\s+alto\s+flujo|\bcnaf\b|oxigeno\s+de\s+alto\s+flujo)\b/', $cleanLow)) {
+            $ventTier = 2;
+            $ventLabel = 'Alto Flujo (CNAF)';
+        } elseif (preg_match('/\b(puntas\s+nasales|canula\s+nasal|mascarilla\s+(?:simple|con\s+reservorio|de\s+reservorio|venturi)|tienda\s+de\s+traqueostomia|oxigeno\s+suplementario|o2\s+por)\b/', $cleanLow)) {
+            $ventTier = 1;
+            $ventLabel = 'Oxigenoterapia Convencional';
+        }
+
+        return [
+            'vasoactives' => $vaso,
+            'antibiotics' => $abx,
+            'sedoanalgesia' => $sedo,
+            'vent_tier' => $ventTier,
+            'vent_label' => $ventLabel,
+        ];
+    }
+
     public static function buildEpisodePayload(string $episodeKey, string $folderPatientName, array $parsedDocs, ?int $year = null, ?int $month = null): array
     {
         usort($parsedDocs, function ($a, $b) {
@@ -433,11 +576,62 @@ class ClinicalParser
             }
         }
         $disDx = $closeDoc ? $closeDoc['diagnoses'] : [];
+        if ($closeDoc && in_array($closeDoc['role'], ['ALTA', 'DEFUNCION'], true) && !empty($closeDoc['text'])) {
+            [$splitAdm, $splitDis] = self::extractSplitDiagnoses($closeDoc['text']);
+            if ($splitDis) {
+                $disDx = $splitDis;
+            }
+            if ($splitAdm && (!$admDx || $closeDoc === $admDoc)) {
+                $admDx = $splitAdm;
+            }
+        }
         if (!$disDx) {
             foreach (array_reverse($parsedDocs) as $d) {
                 if ($d['diagnoses']) { $disDx = $d['diagnoses']; break; }
             }
         }
+
+        $vasoDays = [];
+        $abxDays = [];
+        $sedoDays = [];
+        $bestVentTier = 0;
+        $bestVentLabel = 'Aire Ambiente / Sin soporte';
+        $indicationsCount = 0;
+        foreach ($parsedDocs as $idxD => $d) {
+            if (($d['role'] ?? '') === 'INDICACION') {
+                $indicationsCount++;
+            }
+            if (empty($d['text'])) {
+                continue;
+            }
+            $th = self::extractDocTherapies($d['text']);
+            $dk = !empty($d['doc_date']) ? $d['doc_date'] : ('doc_' . $idxD);
+            foreach ($th['vasoactives'] as $drug) $vasoDays[$drug][$dk] = true;
+            foreach ($th['antibiotics'] as $drug) $abxDays[$drug][$dk] = true;
+            foreach ($th['sedoanalgesia'] as $drug) $sedoDays[$drug][$dk] = true;
+            if ($th['vent_tier'] > $bestVentTier) {
+                $bestVentTier = $th['vent_tier'];
+                $bestVentLabel = $th['vent_label'];
+            }
+        }
+        $fmtList = static function (array $map): ?string {
+            if (!$map) return null;
+            uksort($map, static fn($a, $b) => count($map[$b]) <=> count($map[$a]) ?: strcmp($a, $b));
+            return implode(', ', array_keys($map));
+        };
+        $fmtDays = static function (array $map): string {
+            uksort($map, static fn($a, $b) => count($map[$b]) <=> count($map[$a]) ?: strcmp($a, $b));
+            $out = [];
+            foreach (array_slice($map, 0, 8, true) as $k => $dset) {
+                $out[] = $k . ' (' . count($dset) . 'd)';
+            }
+            return implode(', ', $out);
+        };
+        $thSummaryParts = [];
+        if ($vasoDays) $thSummaryParts[] = 'Vasoactivos: ' . $fmtDays($vasoDays);
+        if ($abxDays) $thSummaryParts[] = 'Antibióticos: ' . $fmtDays($abxDays);
+        if ($sedoDays) $thSummaryParts[] = 'Sedoanalgesia: ' . $fmtDays($sedoDays);
+        if ($bestVentTier >= 2) $thSummaryParts[] = 'Soporte: ' . $bestVentLabel;
 
         $postopRx = '/\b(p\.?o\.?|po\.?|posoperatorio|postoperatorio|post\s+operatorio|posoperado|post\s+operado|post\s+opertorio|reemplazo|recambio|plastia|revascularizacion|bypass|by\s+pass|puente\s+(?:arterial|venoso|aortocoronario)|craneotomia|craniectomia)\b/i';
         $admHasPostop = (bool)array_filter($admDx, fn($x) => preg_match($postopRx, norm_lower((string)$x)));
@@ -471,10 +665,22 @@ class ClinicalParser
             $excerpts[] = '=== ' . $closeDoc['filename'] . " ===\n" . mb_substr($closeDoc['text'], 0, 1800, 'UTF-8');
         }
 
+        $admYear = $admDate ? (int)substr($admDate, 0, 4) : $year;
+        $admMonth = $admDate ? (int)substr($admDate, 5, 2) : $month;
+        $disYear = $disDate ? (int)substr($disDate, 0, 4) : null;
+        $disMonth = $disDate ? (int)substr($disDate, 5, 2) : null;
+        $axisYear = $disYear ?? $admYear;
+        $axisMonth = $disMonth ?? $admMonth;
+        $hasFormalAlta = (bool)($defDocs || $altaDocs || array_filter($parsedDocs, fn($d) => $d['declared_alta_solicitada']));
+
         return [
             'episode_key' => $episodeKey,
-            'year' => $admDate ? (int)substr($admDate, 0, 4) : $year,
-            'month' => $admDate ? (int)substr($admDate, 5, 2) : $month,
+            'year' => $axisYear,
+            'month' => $axisMonth,
+            'admission_year' => $admYear,
+            'admission_month' => $admMonth,
+            'discharge_year' => $disYear,
+            'discharge_month' => $disMonth,
             'folder_paths' => [$episodeKey],
             'patient_name' => $patientName,
             'patient_name_folder' => $folderPatientName,
@@ -487,6 +693,17 @@ class ClinicalParser
             'discharge_date' => $disDate,
             'los_days' => $los,
             'stay_status' => $stayStatus,
+            'has_formal_alta' => $hasFormalAlta,
+            'has_vasoactives' => !empty($vasoDays),
+            'vasoactives_list' => clip_str($fmtList($vasoDays), 390),
+            'has_antibiotics' => !empty($abxDays),
+            'antibiotics_list' => clip_str($fmtList($abxDays), 490),
+            'has_sedoanalgesia' => !empty($sedoDays),
+            'sedoanalgesia_list' => clip_str($fmtList($sedoDays), 390),
+            'has_mechanical_vent' => $bestVentTier >= 2,
+            'ventilation_mode' => $bestVentLabel,
+            'indications_count' => $indicationsCount,
+            'therapies_summary' => $thSummaryParts ? implode(' | ', $thSummaryParts) : null,
             'primary_diagnosis' => $disDx[0] ?? ($admDx[0] ?? null),
             'admission_diagnoses' => $admDx,
             'discharge_diagnoses' => $disDx,

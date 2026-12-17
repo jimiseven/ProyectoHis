@@ -14,9 +14,12 @@ from clinical_parser import (
     ParsedDocument,
     classify_role,
     clean_and_validate_patient_name,
+    consolidate_episode_therapies,
     extract_date_str,
     extract_diagnoses,
+    extract_doc_therapies,
     extract_ident_fields,
+    extract_split_diagnoses,
     infer_sex,
     parse_document,
     resolve_doc_date,
@@ -214,6 +217,85 @@ IV.- DIAGNOSTICOS:
         e_death = RawFileEntry("2023/05/DEF/nota.docx", "nota de guardia.docx", ".docx", len(b_death), "h3", b_death, "EVOLUCIONES")
         pd_death = parse_document(e_death, 2023, 5)
         self.assertTrue(pd_death.declared_death)
+
+    def test_v2_alta_timeline_split_dx_and_indicaciones_therapies(self) -> None:
+        nota_alta_txt = (
+            "NOTA DE ALTA DE UCI 04.01.26\n"
+            "DIAGNOSTICOS DE INGRESO:\n"
+            "1. PO INMEDIATO DE REEMPLAZO DE VALVULA AORTICA\n"
+            "2. SHOCK CARDIOGENICO\n"
+            "DIAGNOSTICOS DE EGRESO UTI:\n"
+            "1. INSUFICIENCIA RESPIRATORIA AGUDA RESUELTA\n"
+            "2. FIBRILACION AURICULAR PAROXISTICA\n"
+        )
+        adm_split, dis_split = extract_split_diagnoses(nota_alta_txt)
+        self.assertTrue(any("VALVULA AORTICA" in d for d in adm_split))
+        self.assertTrue(any("FIBRILACION AURICULAR" in d for d in dis_split))
+        self.assertFalse(any("FIBRILACION AURICULAR" in d for d in adm_split))
+
+        neg_txt = (
+            "EVOLUCION 03.01.26\n"
+            "Hemodinamicamente estable, sin requerimiento de vasoactivos.\n"
+            "Sin ventilacion mecanica, respirando aire ambiente.\n"
+            "Sin requerimiento de sedoanalgesia.\n"
+        )
+        neg_th = extract_doc_therapies(neg_txt)
+        self.assertEqual(neg_th["vasoactives"], [])
+        self.assertEqual(neg_th["sedoanalgesia"], [])
+        self.assertNotEqual(neg_th["vent_tier"], 4)
+
+        pos_txt = (
+            "INDICACIONES MEDICAS UTI 01.01.26\n"
+            "1. Ventilacion mecanica invasiva modo ACV\n"
+            "2. Noradrenalina 8 mg en 100 ml SF EV BIC\n"
+            "3. Meropenem 1 g EV c/8h + Vancomicina 1 g EV c/12h\n"
+            "4. Fentanilo + Midazolam en infusion continua\n"
+        )
+        pos_th = extract_doc_therapies(pos_txt)
+        self.assertIn("Noradrenalina", pos_th["vasoactives"])
+        self.assertIn("Meropenem", pos_th["antibiotics"])
+        self.assertIn("Vancomicina", pos_th["antibiotics"])
+        self.assertIn("Fentanilo", pos_th["sedoanalgesia"])
+        self.assertIn("Midazolam", pos_th["sedoanalgesia"])
+        self.assertEqual(pos_th["vent_tier"], 4)
+        self.assertEqual(pos_th["vent_label"], "VMI (Ventilación Mecánica Invasiva)")
+
+        rules = load_taxonomy()
+        e_adm = RawFileEntry("2025/12/CRUZ/adm.docx", "28.12.25.docx", ".docx", 10, "a1", b"", "EVOLUCIONES")
+        e_alt = RawFileEntry("2025/12/CRUZ/alta.docx", "NOTA DE ALTA 04.01.26.docx", ".docx", 10, "a2", b"", "EVOLUCIONES")
+        d_adm = ParsedDocument(e_adm, "ADMISION", date(2025, 12, 28), "NOTA DE ADMISION 28.12.25\nPaciente JUAN PEREZ TEST\nDIAGNOSTICO: SHOCK CARDIOGENICO", "JUAN PEREZ TEST", 62, "M", "Quirofano", None, None, True, ["SHOCK CARDIOGENICO"], False, False, False)
+        d_alt = ParsedDocument(e_alt, "ALTA", date(2026, 1, 4), "NOTA DE ALTA UCI 04.01.26\nPaciente JUAN PEREZ TEST\nDIAGNOSTICO DE EGRESO: NEUMONIA ASOCIADA A VENTILADOR", "JUAN PEREZ TEST", 62, "M", None, None, None, False, ["NEUMONIA ASOCIADA A VENTILADOR"], True, False, True)
+        ep = summarize_episode(
+            "2025/12/CRUZ",
+            ["2025/12/CRUZ"],
+            "JUAN PEREZ TEST",
+            [d_adm, d_alt],
+            ["01.01.26 INDICACIONES.docx"],
+            rules,
+            2025,
+            12,
+            0,
+            parsed_indications=[{
+                "filename": "01.01.26 INDICACIONES.docx",
+                "rel_path": "2025/12/CRUZ/01.01.26 INDICACIONES.docx",
+                "doc_date": date(2026, 1, 1),
+                "md5": "ind1",
+                "text": pos_txt,
+            }],
+        )
+        self.assertEqual(ep["year"], 2026)
+        self.assertEqual(ep["month"], 1)
+        self.assertEqual(ep["admission_year"], 2025)
+        self.assertEqual(ep["admission_month"], 12)
+        self.assertEqual(ep["discharge_year"], 2026)
+        self.assertEqual(ep["discharge_month"], 1)
+        self.assertTrue(ep["has_formal_alta"])
+        self.assertTrue(ep["has_vasoactives"])
+        self.assertTrue(ep["has_antibiotics"])
+        self.assertTrue(ep["has_sedoanalgesia"])
+        self.assertTrue(ep["has_mechanical_vent"])
+        self.assertEqual(ep["indications_count"], 1)
+        self.assertEqual(ep["ventilation_mode"], "VMI (Ventilación Mecánica Invasiva)")
 
 
 if __name__ == "__main__":

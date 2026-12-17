@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import difflib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Optional
 
@@ -11,12 +11,14 @@ from clinical_parser import (
     BAD_FOLDER_PATIENT_NAMES,
     ParsedDocument,
     clean_and_validate_patient_name,
+    extract_doc_therapies,
     names_share_token,
     parse_document,
+    resolve_doc_date,
     summarize_episode,
 )
 from inventory import PatientMonthFolder
-from readers import DocComReader
+from readers import DocComReader, read_document_bytes
 from taxonomy import CategoryRule, phonetic_tokens
 
 
@@ -57,6 +59,7 @@ class ParsedFolderBundle:
     has_admission: bool
     has_formal_close: bool
     md5s: set[str]
+    indications: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _month_index(year: Optional[int], month: Optional[int]) -> Optional[int]:
@@ -68,8 +71,17 @@ def _month_index(year: Optional[int], month: Optional[int]) -> Optional[int]:
 def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBundle) -> bool:
     """Decide if two bundles of the same patient belong to the same ICU stay."""
     # Standalone follow-up INFORME MEDICO written right at or before prev discharge belongs to prev stay
-    if all(d.role == "INFORME" for d in next_b.docs):
+    if next_b.docs and all(d.role == "INFORME" for d in next_b.docs):
         if prev_b.max_date and next_b.min_date and (next_b.min_date - prev_b.max_date).days <= 3:
+            return True
+
+    # INDICACIONES-only folder continuing a stay across month boundary or sharing folder dates
+    if not next_b.docs and next_b.indications:
+        if prev_b.max_date and next_b.min_date:
+            gap = (next_b.min_date - prev_b.max_date).days
+            if gap <= 5:
+                return True
+        elif _month_index(prev_b.folder.year, prev_b.folder.month) == _month_index(next_b.folder.year, next_b.folder.month):
             return True
 
     # Identical clinical docs copied across folders -> same stay if dates overlap or gap <= 14d
@@ -145,17 +157,29 @@ def _split_bundle_on_internal_gap(bundle: ParsedFolderBundle) -> list[ParsedFold
     extra_docs = [d for d in dated if d not in clinical_dated] + undated
     chunks[-1].extend(extra_docs)
     out: list[ParsedFolderBundle] = []
-    for ch in chunks:
+    for idx_ch, ch in enumerate(chunks):
         c_dates = [d.doc_date for d in ch if d.doc_date is not None]
+        c_min = min(c_dates) if c_dates else None
+        c_max = max(c_dates) if c_dates else None
+        ch_inds: list[dict[str, Any]] = []
+        if bundle.indications:
+            for ind in bundle.indications:
+                idt = ind.get("doc_date")
+                if idt and c_min and c_max:
+                    if (c_min - idt).days <= 2 and (idt - c_max).days <= 2:
+                        ch_inds.append(ind)
+                elif idx_ch == len(chunks) - 1:
+                    ch_inds.append(ind)
         out.append(
             ParsedFolderBundle(
                 folder=bundle.folder,
                 docs=ch,
-                min_date=min(c_dates) if c_dates else None,
-                max_date=max(c_dates) if c_dates else None,
+                min_date=c_min,
+                max_date=c_max,
                 has_admission=any(d.role == "ADMISION" for d in ch),
                 has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in ch),
                 md5s={d.entry.md5 for d in ch},
+                indications=ch_inds,
             )
         )
     return out
@@ -166,7 +190,7 @@ def build_episodes(
     rules: list[CategoryRule],
     doc_reader: Optional[DocComReader] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Parse all folders, merge cross-month stays, and mark repeat patients."""
+    """Parse all folders (EVOLUCIONES + INDICACIONES), merge stays, and mark repeat patients."""
     bundles: list[ParsedFolderBundle] = []
     for folder in folders:
         parsed_docs: list[ParsedDocument] = []
@@ -174,7 +198,25 @@ def build_episodes(
             parsed_docs.append(
                 parse_document(entry, folder.year, folder.month, doc_reader=doc_reader)
             )
+        parsed_indications: list[dict[str, Any]] = []
+        for ind_entry in getattr(folder, "indication_files", []):
+            txt = read_document_bytes(ind_entry.filename, ind_entry.data, doc_reader=doc_reader)
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            ind_dt = resolve_doc_date(ind_entry.filename, "\n".join(lines[:8]), folder.year, folder.month)
+            parsed_indications.append(
+                {
+                    "filename": ind_entry.filename,
+                    "rel_path": ind_entry.rel_path,
+                    "md5": ind_entry.md5,
+                    "doc_date": ind_dt,
+                    "text": txt,
+                    "therapies": extract_doc_therapies(txt),
+                }
+            )
+
         dates = [d.doc_date for d in parsed_docs if d.doc_date is not None]
+        if not dates:
+            dates = [i["doc_date"] for i in parsed_indications if i.get("doc_date") is not None]
         raw_bundle = ParsedFolderBundle(
             folder=folder,
             docs=parsed_docs,
@@ -182,7 +224,8 @@ def build_episodes(
             max_date=max(dates) if dates else None,
             has_admission=any(d.role == "ADMISION" for d in parsed_docs),
             has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in parsed_docs),
-            md5s={d.entry.md5 for d in parsed_docs},
+            md5s={d.entry.md5 for d in parsed_docs} | {i["md5"] for i in parsed_indications},
+            indications=parsed_indications,
         )
         bundles.extend(_split_bundle_on_internal_gap(raw_bundle))
 
@@ -249,8 +292,10 @@ def build_episodes(
                 stay_groups.append([item])
 
         prev_discharge: Optional[date] = None
+        ep_seq = 0
         for idx, grp in enumerate(stay_groups):
             all_docs: list[ParsedDocument] = []
+            all_indications: list[dict[str, Any]] = []
             seen_md5: set[str] = set()
             dup_count = sum(x[0].folder.duplicate_files_skipped for x in grp)
             folder_paths: list[str] = []
@@ -266,7 +311,19 @@ def build_episodes(
                         continue
                     seen_md5.add(doc.entry.md5)
                     all_docs.append(doc)
+                for ind in bundle.indications:
+                    if ind["md5"] in seen_md5:
+                        dup_count += 1
+                        cross_month_md5_deduped += 1
+                        continue
+                    seen_md5.add(ind["md5"])
+                    all_indications.append(ind)
 
+            # Skip orphan INDICACIONES-only group if no clinical evolution/admission/alta doc exists in the stay
+            if not all_docs:
+                continue
+
+            ep_seq += 1
             first_folder = grp[0][0].folder
             base_ep_key = folder_paths[0]
             seen_cnt = seen_episode_keys.get(base_ep_key, 0) + 1
@@ -283,14 +340,15 @@ def build_episodes(
                 month=first_folder.month,
                 duplicate_files_skipped=dup_count,
                 in_altas_subdir=any(x[0].folder.in_altas_subdir for x in grp),
+                parsed_indications=all_indications,
             )
             ep["canonical_patient_key"] = " ".join(phonetic_tokens(cluster["canonical_name"]))
-            ep["is_readmission"] = idx > 0
-            ep["episode_sequence"] = idx + 1
+            ep["is_readmission"] = ep_seq > 1
+            ep["episode_sequence"] = ep_seq
             ep["merged_month_folders"] = len(grp)
 
             # Calculate days since previous discharge if repeat admission
-            if idx > 0 and prev_discharge and ep["admission_date"]:
+            if ep_seq > 1 and prev_discharge and ep["admission_date"]:
                 adm_dt = date.fromisoformat(ep["admission_date"])
                 ep["days_since_prev_discharge"] = (adm_dt - prev_discharge).days
             else:
@@ -301,7 +359,7 @@ def build_episodes(
 
             episodes_out.append(ep)
 
-    episodes_out.sort(key=lambda e: (e["admission_date"] or "9999-99-99", e["patient_name"]))
+    episodes_out.sort(key=lambda e: (e["discharge_date"] or e["admission_date"] or "9999-99-99", e["patient_name"]))
     merge_stats = {
         "episodes_generated": len(episodes_out),
         "unique_patients_estimated": len(patient_clusters),

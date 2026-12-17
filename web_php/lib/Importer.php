@@ -131,26 +131,48 @@ class Importer
             $admDate = normalize_db_date($ep['admission_date'] ?? null);
             $disDate = normalize_db_date($ep['discharge_date'] ?? null);
             $stayStatus = normalize_stay_status($ep['stay_status'] ?? 'SIN_NOTA_ALTA');
+            $hasFormalAlta = !empty($ep['has_formal_alta']) || in_array($stayStatus, ['ALTA_UCI', 'ALTA_SOLICITADA', 'DEFUNCION', 'TRASLADO'], true);
             $originService = clip_str(isset($ep['origin_service']) ? (string)$ep['origin_service'] : null, 120);
             $primaryDx = clip_str(isset($ep['primary_diagnosis']) ? (string)$ep['primary_diagnosis'] : null, 500);
             $catsCache = clip_str(implode(', ', $allCats), 500) ?? '';
             $kwsCache = clip_str(implode(', ', $allKws), 500) ?? '';
-            $yearVal = isset($ep['year']) && $ep['year'] !== null && $ep['year'] !== '' ? (int)$ep['year'] : null;
-            $monthVal = isset($ep['month']) && $ep['month'] !== null && $ep['month'] !== '' ? (int)$ep['month'] : null;
+            $admYearVal = isset($ep['admission_year']) && $ep['admission_year'] !== null && $ep['admission_year'] !== ''
+                ? (int)$ep['admission_year'] : ($admDate ? (int)substr($admDate, 0, 4) : (isset($ep['year']) && $ep['year'] !== '' ? (int)$ep['year'] : null));
+            $admMonthVal = isset($ep['admission_month']) && $ep['admission_month'] !== null && $ep['admission_month'] !== ''
+                ? (int)$ep['admission_month'] : ($admDate ? (int)substr($admDate, 5, 2) : (isset($ep['month']) && $ep['month'] !== '' ? (int)$ep['month'] : null));
+            $disYearVal = isset($ep['discharge_year']) && $ep['discharge_year'] !== null && $ep['discharge_year'] !== ''
+                ? (int)$ep['discharge_year'] : ($disDate ? (int)substr($disDate, 0, 4) : null);
+            $disMonthVal = isset($ep['discharge_month']) && $ep['discharge_month'] !== null && $ep['discharge_month'] !== ''
+                ? (int)$ep['discharge_month'] : ($disDate ? (int)substr($disDate, 5, 2) : null);
+            // V2 Alta-driven accounting axis: year/month follow Nota de Alta / discharge_date (fallback admission_date)
+            $yearVal = $disYearVal ?? $admYearVal;
+            $monthVal = $disMonthVal ?? $admMonthVal;
             $ageVal = isset($ep['age_years']) && $ep['age_years'] !== null && $ep['age_years'] !== '' ? (int)$ep['age_years'] : null;
             $losVal = compute_episode_los_days($admDate, $disDate, $ep['los_days'] ?? null);
+
+            $hasVaso = !empty($ep['has_vasoactives']) ? 1 : 0;
+            $vasoList = clip_str(isset($ep['vasoactives_list']) ? (string)$ep['vasoactives_list'] : null, 390);
+            $hasAbx = !empty($ep['has_antibiotics']) ? 1 : 0;
+            $abxList = clip_str(isset($ep['antibiotics_list']) ? (string)$ep['antibiotics_list'] : null, 490);
+            $hasSedo = !empty($ep['has_sedoanalgesia']) ? 1 : 0;
+            $sedoList = clip_str(isset($ep['sedoanalgesia_list']) ? (string)$ep['sedoanalgesia_list'] : null, 390);
+            $hasVent = !empty($ep['has_mechanical_vent']) ? 1 : 0;
+            $ventMode = clip_str(isset($ep['ventilation_mode']) ? (string)$ep['ventilation_mode'] : null, 120);
+            $indCnt = (int)($ep['indications_count'] ?? 0);
+            $thSummary = clip_str(isset($ep['therapies_summary']) ? (string)$ep['therapies_summary'] : null, 2000);
 
             if ($exRow) {
                 $epId = (int)$exRow['id'];
                 $upd = $pdo->prepare(
-                    'UPDATE episodes SET patient_id=?, batch_id=?, year=?, month=?, folder_paths=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, is_postoperative=?, is_cardiac_surgery=?, origin_service=?, primary_diagnosis=?, categories_cache=?, keywords_cache=?, needs_review=?, review_reasons=?, duplicate_files_skipped=?, clinical_excerpt=? WHERE id=?'
+                    'UPDATE episodes SET patient_id=?, batch_id=?, year=?, month=?, admission_year=?, admission_month=?, discharge_year=?, discharge_month=?, folder_paths=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, has_formal_alta=?, is_postoperative=?, is_cardiac_surgery=?, origin_service=?, primary_diagnosis=?, categories_cache=?, keywords_cache=?, has_vasoactives=?, vasoactives_list=?, has_antibiotics=?, antibiotics_list=?, has_sedoanalgesia=?, sedoanalgesia_list=?, has_mechanical_vent=?, ventilation_mode=?, indications_count=?, therapies_summary=?, needs_review=?, review_reasons=?, duplicate_files_skipped=?, clinical_excerpt=? WHERE id=?'
                 );
                 $upd->execute([
-                    $patientId, $batchId, $yearVal, $monthVal, $folderPathsStr,
+                    $patientId, $batchId, $yearVal, $monthVal, $admYearVal, $admMonthVal, $disYearVal, $disMonthVal, $folderPathsStr,
                     $ageVal, $admDate, $disDate,
-                    $losVal, $stayStatus,
+                    $losVal, $stayStatus, $hasFormalAlta ? 1 : 0,
                     $isPostop ? 1 : 0, $isCardiac ? 1 : 0, $originService,
                     $primaryDx, $catsCache, $kwsCache,
+                    $hasVaso, $vasoList, $hasAbx, $abxList, $hasSedo, $sedoList, $hasVent, $ventMode, $indCnt, $thSummary,
                     $needsReview ? 1 : 0, $reasonsStr, (int)($ep['duplicate_files_skipped'] ?? 0),
                     $ep['clinical_excerpt'] ?? null, $epId
                 ]);
@@ -159,14 +181,15 @@ class Importer
                 $updated++;
             } else {
                 $ins = $pdo->prepare(
-                    'INSERT INTO episodes (patient_id, batch_id, episode_key, year, month, folder_paths, age_at_admission, admission_date, discharge_date, los_days, stay_status, is_postoperative, is_cardiac_surgery, origin_service, primary_diagnosis, categories_cache, keywords_cache, needs_review, review_reasons, duplicate_files_skipped, clinical_excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+                    'INSERT INTO episodes (patient_id, batch_id, episode_key, year, month, admission_year, admission_month, discharge_year, discharge_month, folder_paths, age_at_admission, admission_date, discharge_date, los_days, stay_status, has_formal_alta, is_postoperative, is_cardiac_surgery, origin_service, primary_diagnosis, categories_cache, keywords_cache, has_vasoactives, vasoactives_list, has_antibiotics, antibiotics_list, has_sedoanalgesia, sedoanalgesia_list, has_mechanical_vent, ventilation_mode, indications_count, therapies_summary, needs_review, review_reasons, duplicate_files_skipped, clinical_excerpt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
                 );
                 $ins->execute([
-                    $patientId, $batchId, $epKey, $yearVal, $monthVal, $folderPathsStr,
+                    $patientId, $batchId, $epKey, $yearVal, $monthVal, $admYearVal, $admMonthVal, $disYearVal, $disMonthVal, $folderPathsStr,
                     $ageVal, $admDate, $disDate,
-                    $losVal, $stayStatus,
+                    $losVal, $stayStatus, $hasFormalAlta ? 1 : 0,
                     $isPostop ? 1 : 0, $isCardiac ? 1 : 0, $originService,
                     $primaryDx, $catsCache, $kwsCache,
+                    $hasVaso, $vasoList, $hasAbx, $abxList, $hasSedo, $sedoList, $hasVent, $ventMode, $indCnt, $thSummary,
                     $needsReview ? 1 : 0, $reasonsStr, (int)($ep['duplicate_files_skipped'] ?? 0),
                     $ep['clinical_excerpt'] ?? null
                 ]);

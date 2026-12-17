@@ -465,8 +465,8 @@ async function runSuite(opts) {
       assert.ok(inspected.cCount >= 1, 'Barra de categoría debe listar enlaces directos a historia clínica del paciente');
 
       await client.navigate(`${baseUrl}/${inspected.firstPatHref}`);
-      const okDetail = await client.evalJs('return document.body.textContent.includes("Episodios Registrados") || document.querySelectorAll(".card").length >= 2;');
-      assert.equal(okDetail, true, 'La historia clínica del paciente enlazado debe abrir correctamente');
+      const okDetail = await client.evalJs('return document.body.textContent.includes("Historial Cronológico de Internaciones") && document.body.textContent.includes("Terapias e Indicaciones Registradas");');
+      assert.equal(okDetail, true, 'La historia clínica del paciente enlazado debe abrir y mostrar Terapias e Indicaciones Registradas');
       await client.navigate(`${baseUrl}/index.php?year=2026`);
       await client.evalJs('showMonthInspector(0); showCatInspector(0); document.getElementById("monthBarInspector")?.scrollIntoView({ block: "center" });');
       return `${inspected.mCount} historias en mes, ${inspected.cCount} en categoría`;
@@ -502,8 +502,8 @@ async function runSuite(opts) {
       }
       const hasPatNum = await client.evalJs('return document.querySelector("table tbody tr td.sub")?.textContent.trim() === "1";');
       assert.equal(hasPatNum, true, 'patients.php debe mostrar columna numerada #');
-      const hasAdvMamani = await client.evalJs('return Boolean(document.querySelector("input[name=age_min]") && document.querySelector("input[name=los_min]") && document.querySelector("select[name=origin_service]"));');
-      assert.equal(hasAdvMamani, true, 'patients.php debe mostrar filtros de Edad, Estadía y Procedencia');
+      const hasAdvMamani = await client.evalJs('return Boolean(document.querySelector("input[name=age_min]") && document.querySelector("input[name=los_min]") && document.querySelector("select[name=origin_service]") && document.querySelector("select[name=has_alta]") && document.querySelector("select[name=therapy]"));');
+      assert.equal(hasAdvMamani, true, 'patients.php debe mostrar filtros de Edad, Estadía, Procedencia, Control de Alta y Terapia');
       return '5 rutas secundarias verificadas sin errores';
     });
 
@@ -533,6 +533,9 @@ async function runSuite(opts) {
         const hasAgeMin = Boolean(document.querySelector('input[name="age_min"]'));
         const hasLosMin = Boolean(document.querySelector('input[name="los_min"]'));
         const hasOrigin = Boolean(document.querySelector('select[name="origin_service"]'));
+        const hasAltaSel = Boolean(document.querySelector('select[name="has_alta"]'));
+        const hasTherapySel = Boolean(document.querySelector('select[name="therapy"]'));
+        const hasTherapyCard = Boolean(document.getElementById('secTerapiasAltas'));
         const advVisible = getComputedStyle(document.getElementById('advFilterBox')).display !== 'none';
         const resp = await fetch('index.php?year=2026&export=xlsx');
         const ctype = resp.headers.get('content-type') || '';
@@ -541,10 +544,14 @@ async function runSuite(opts) {
         const respPat = await fetch('patients.php?year=2026&export=xlsx');
         const bufPat = new Uint8Array(await respPat.arrayBuffer());
         const sigPat = String.fromCharCode(bufPat[0] || 0, bufPat[1] || 0);
+        const respV2 = await fetch('index.php?year=2026&has_alta=formal&therapy=vasoactives');
         return {
           hasAgeMin,
           hasLosMin,
           hasOrigin,
+          hasAltaSel,
+          hasTherapySel,
+          hasTherapyCard,
           advVisible,
           status: resp.status,
           ctype,
@@ -552,10 +559,13 @@ async function runSuite(opts) {
           len: buf.length,
           statusPat: respPat.status,
           sigPat,
-          lenPat: bufPat.length
+          lenPat: bufPat.length,
+          statusV2: respV2.status
         };
       `);
-      assert.equal(uiAndXlsx.hasAgeMin && uiAndXlsx.hasLosMin && uiAndXlsx.hasOrigin, true, 'Dashboard debe mostrar filtros Edad, Estadía y Procedencia');
+      assert.equal(uiAndXlsx.hasAgeMin && uiAndXlsx.hasLosMin && uiAndXlsx.hasOrigin && uiAndXlsx.hasAltaSel && uiAndXlsx.hasTherapySel, true, 'Dashboard debe mostrar filtros Edad, Estadía, Procedencia, Control de Alta y Terapia');
+      assert.equal(uiAndXlsx.hasTherapyCard, true, 'Dashboard debe incluir tarjeta de Control de Altas y Soporte UTI');
+      assert.equal(uiAndXlsx.statusV2, 200, 'Filtro v2 has_alta+therapy debe responder 200');
       assert.equal(uiAndXlsx.advVisible, true, 'Panel Avanzados debe abrirse automáticamente con filtros Mamani activos');
       assert.equal(uiAndXlsx.status, 200);
       assert.ok(uiAndXlsx.ctype.includes('spreadsheetml.sheet'), `Content-Type inesperado: ${uiAndXlsx.ctype}`);

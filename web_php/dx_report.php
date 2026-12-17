@@ -9,11 +9,13 @@ $pdo = get_db();
 
 $built = build_dashboard_filters($_GET);
 $f = $built['filters'];
+$kwInfo = $built['kw_info'];
 $whereSql = $built['whereSql'];
 $params = $built['params'];
+$includeSecondary = !empty($_GET['include_secondary']);
 
-$episodes = fetch_filtered_episodes($pdo, $whereSql, $params);
-$dxStats = compute_diagnosis_stats($pdo, $episodes, $whereSql, $params);
+$episodes = fetch_filtered_episodes($pdo, $whereSql, $params, $kwInfo, $f);
+$dxStats = compute_diagnosis_stats($pdo, $episodes, $whereSql, $params, $kwInfo, $includeSecondary, (string)($f['clinical_group'] ?? ''), (string)($f['category'] ?? ''));
 
 $selectedDx = trim((string)($_GET['dx'] ?? ''));
 $selectedDxNorm = $selectedDx !== '' ? (normalize_dx_stat_label($selectedDx) ?? norm_upper($selectedDx)) : '';
@@ -74,24 +76,30 @@ $allDxUrl = 'dx_report.php' . ($baseQuery ? '?' . http_build_query($baseQuery) :
 
 $exportType = $_GET['export'] ?? '';
 if ($exportType === 'csv_dx') {
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
     header('Content-Type: text/csv; charset=UTF-8');
     header('Content-Disposition: attachment; filename="informe_diagnosticos_sin_repetir.csv"');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['#', 'Diagnóstico', 'Pacientes únicos', '% sobre pacientes', 'Mes-Paciente (1 por mes/pac.)']);
+    fputcsv($out, ['#', 'Diagnóstico', 'Pacientes únicos', '% sobre pacientes', 'Mes-Paciente (1 por mes/pac.)'], ';');
     foreach ($rankedDx as $idx => $item) {
-        fputcsv($out, [$idx + 1, $item['dx'], $item['patients'], $item['pct'] . '%', $item['patient_months']]);
+        fputcsv($out, [$idx + 1, $item['dx'], $item['patients'], $item['pct'] . '%', $item['patient_months']], ';');
     }
     fclose($out);
     exit;
 }
 
 if ($exportType === 'csv_patients') {
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
     header('Content-Type: text/csv; charset=UTF-8');
     header('Content-Disposition: attachment; filename="informe_pacientes_diagnosticos_sin_repetir.csv"');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['ID Paciente', 'Paciente', 'CI/HCL', 'Sexo', 'Fecha(s) de Ingreso', 'Meses en rango', 'Diagnósticos (1 por mes/paciente)']);
+    fputcsv($out, ['ID Paciente', 'Paciente', 'CI/HCL', 'Sexo', 'Fecha(s) de Ingreso', 'Meses en rango', 'Diagnósticos (1 por mes/paciente)'], ';');
     foreach ($patientsList as $p) {
         $parts = [];
         foreach ($p['by_month'] as $ym => $dxArr) {
@@ -105,26 +113,14 @@ if ($exportType === 'csv_patients') {
             implode(', ', $p['admission_dates']),
             implode(', ', $p['months']),
             implode(' ; ', $parts),
-        ]);
+        ], ';');
     }
     fclose($out);
     exit;
 }
 
-$filterDesc = [];
-$filterDesc[] = 'Año: ' . ($f['year'] !== '' ? $f['year'] : 'Todos');
-if ($f['month'] !== '' && $f['month_to'] !== '') {
-    $filterDesc[] = 'Meses: ' . month_name_es((int)$f['month']) . ' a ' . month_name_es((int)$f['month_to']);
-} elseif ($f['month'] !== '') {
-    $filterDesc[] = 'Mes: ' . month_name_es((int)$f['month']);
-} elseif ($f['month_to'] !== '') {
-    $filterDesc[] = 'Hasta mes: ' . month_name_es((int)$f['month_to']);
-}
-if ($f['category'] !== '') $filterDesc[] = 'Categoría: ' . $f['category'];
-if ($f['status'] !== '') $filterDesc[] = 'Estado: ' . $f['status'];
-if ($f['sex'] !== '') $filterDesc[] = 'Sexo: ' . $f['sex'];
-if ($f['cardiac']) $filterDesc[] = 'Solo Cirugía Cardíaca';
-if ($f['kw'] !== '') $filterDesc[] = 'Búsqueda: ' . $f['kw'];
+$filterMeta = describe_active_filters($f, $_GET, 'dx_report.php');
+$filterDesc = [$filterMeta['summary']];
 
 $pageTitle = 'Informe de Diagnósticos y Pacientes - UCI';
 require __DIR__ . '/includes/header.php';
@@ -179,9 +175,20 @@ require __DIR__ . '/includes/header.php';
       <div class="sub">Basado en los 3 primeros diagnósticos de la Nota de Admisión agrupados por patología principal (máx. 1 por mes/paciente).</div>
     </div>
     <input type="text" id="filterDxInput" placeholder="Filtrar diagnóstico en esta lista..." style="max-width:280px;" oninput="filterDxRows(this.value)">
+    <?php
+      $secToggleParams = $_GET;
+      if ($includeSecondary) {
+          unset($secToggleParams['include_secondary']);
+      } else {
+          $secToggleParams['include_secondary'] = '1';
+      }
+    ?>
+    <a class="btn btn-secondary btn-sm" href="dx_report.php?<?= h(http_build_query($secToggleParams)) ?>">
+      <?= $includeSecondary ? 'Ocultar Secundarios (Artrosis/Chagas/etc.)' : 'Incluir Secundarios' ?>
+    </a>
   </div>
   <div class="table-wrap" style="max-height:420px;overflow:auto;">
-    <table id="dxTable">
+    <table id="dxTable" class="table-compact">
       <thead>
         <tr>
           <th style="width:45px;">#</th>
@@ -200,7 +207,7 @@ require __DIR__ . '/includes/header.php';
             $rowUrl = 'dx_report.php?' . http_build_query(array_merge($baseQuery, ['dx' => $item['dx']]));
             $isActiveDx = ($selectedDxNorm === $item['dx']);
           ?>
-            <tr data-dx="<?= h(mb_strtolower($item['dx'], 'UTF-8')) ?>" <?= $isActiveDx ? 'style="background:#eff6ff;"' : '' ?>>
+            <tr data-dx="<?= h(mb_strtolower($item['dx'], 'UTF-8')) ?>" <?= $isActiveDx ? 'class="row-highlight"' : '' ?>>
               <td><?= $idx + 1 ?></td>
               <td><?= h($item['dx']) ?></td>
               <td><strong><?= (int)$item['patients'] ?></strong></td>
@@ -256,8 +263,8 @@ require __DIR__ . '/includes/header.php';
             foreach ($groupsToRender as $ymKey => $groupRows):
           ?>
             <?php if ($sortMode === 'grouped_date'): ?>
-              <tr style="background:#f1f5f9;">
-                <td colspan="6" style="font-weight:700;color:#1e293b;">
+              <tr class="row-group">
+                <td colspan="6">
                   <?= h($formatYmLabel((string)$ymKey)) ?>
                   <span class="badge badge-blue" style="margin-left:6px;"><?= count($groupRows) ?> paciente<?= count($groupRows) === 1 ? '' : 's' ?></span>
                 </td>

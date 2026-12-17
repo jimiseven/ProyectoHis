@@ -50,24 +50,98 @@ class ClinicalParser
         $fn = norm_upper($filename);
         $head = norm_upper($firstLines);
         if (str_contains($fn, 'DEFUN') || str_contains($fn, 'OBITO') || str_contains($fn, 'FALLEC')
-            || str_contains($head, 'NOTA DE DEFUNCION') || str_contains($head, 'PARO Y DEFUNCION')) {
+            || str_contains($head, 'NOTA DE DEFUNCION') || str_contains($head, 'PARO Y DEFUNCION')
+            || str_contains($head, 'NOTA DE OBITO') || str_contains($head, 'CERTIFICADO DE DEFUNCION')
+            || str_contains($head, 'CERTIFICADO MEDICO DE DEFUNCION') || str_contains($head, 'DIAGNOSTICOS DE DEFUNCION')) {
             return 'DEFUNCION';
+        }
+        if (str_contains($fn, 'ALTA') || str_contains($fn, 'EPICRISIS') || str_contains($fn, 'EGRESO')
+            || preg_match('/\b(NOTA\s+DE\s+ALTA|RESUMEN\s+DE\s+ALTA|INFORME\s+DE\s+ALTA|EVOLUCION\s+[YDE]+\s+ALTA|INDICACIONES\s+(?:DE\s+)?ALTA|ALTA\s+(?:DE\s+(?:SALAS\s+DE\s+)?|POR\s+)?U\.?[CT]\.?I\.?|NOTA\s+DE\s+EGRESO|EGRESO\s+DE\s+U[CT]I|EPICRISIS|CONDICIONES\s+DE\s+ALTA|NOTA\s+DE\s+TRASLADO)\b/', $head)) {
+            return 'ALTA';
         }
         if (str_contains($fn, 'INFORME') || str_contains($fn, 'CERTIFICADO') || str_contains($fn, 'CONSENTIMIENTO')
             || str_starts_with($head, 'INFORME') || str_starts_with($head, 'CERTIFICADO')) {
             return 'INFORME';
         }
-        if (str_contains($fn, 'ALTA') || str_contains($fn, 'EPICRISIS') || str_contains($fn, 'EGRESO')
-            || str_contains($head, 'NOTA DE ALTA') || str_contains($head, 'EVOLUCION Y ALTA')
-            || str_contains($head, 'ALTA DE UCI') || str_contains($head, 'ALTA UCI')) {
-            return 'ALTA';
-        }
         if (str_contains($fn, 'ADMISION') || str_contains($fn, 'ADMI') || str_contains($fn, 'INGRESO')
             || preg_match('/\bAD\b/', $fn)
-            || str_contains($head, 'NOTA DE ADMISION') || str_contains($head, 'ADMISION A UCI')) {
+            || str_contains($head, 'NOTA DE ADMISION') || str_contains($head, 'ADMISION A UCI')
+            || str_contains($head, 'ADMISION A UTI') || str_contains($head, 'NOTA DE INGRESO')) {
             return 'ADMISION';
         }
         return 'EVOLUCION';
+    }
+
+    private static function cleanAndValidatePatientName(?string $raw): ?string
+    {
+        if ($raw === null || trim($raw) === '') {
+            return null;
+        }
+        $cand = preg_replace('/[-–—]+/u', ' ', $raw) ?? $raw;
+        $cand = trim((string)(preg_replace('/\s+/u', ' ', $cand) ?? $cand), " .:-_\"'“”()");
+        if ($cand === '' || preg_match('/\d/', $cand)) {
+            return null;
+        }
+        $up = norm_upper($cand);
+        $parts = preg_split(
+            '/\s+\b(?:DE\s+\d+\s*ANOS|CON\s+(?:EL\s+)?DIAGNOSTIC|INTERNAD[OA]|TRANSFERID[OA]|'
+            . 'DERIVAD[OA]|TRASLADAD[OA]|INGRESA|CON\s+ANTECEDENT|CON\s+HISTORIA|PORTADOR|'
+            . 'QUIEN\s+CURSA|DE\s+SEXO|SEXO|MASCULIN|FEMENIN|PROCEDENTE|CAJA\s+BANCARIA|'
+            . 'CAJA\s+NACIONAL|SEGURO)\b/u',
+            $up,
+            2
+        );
+        $up = trim((string)($parts[0] ?? $up), " .:-");
+
+        while (true) {
+            $newUp = trim((string)preg_replace(
+                '/^(?:PACIENTE|NOMBRES?(?:\s+Y\s+APELLIDOS?)?|APELLIDOS?|DE|DEL|SR\.?|SRA\.?|SRTA\.?|DON|DONA|N\.?N\.?)\s+/u',
+                '',
+                $up
+            ), " .:-");
+            if ($newUp === $up) {
+                break;
+            }
+            $up = $newUp;
+        }
+
+        $tokens = array_values(array_filter(explode(' ', $up), static fn(string $t): bool => mb_strlen($t, 'UTF-8') >= 2 || in_array($t, ['Y', 'DE'], true)));
+        if (count($tokens) < 2 || count($tokens) > 7) {
+            return null;
+        }
+        if (in_array($tokens[0], ['EN', 'CON', 'QUE', 'SIN', 'POR', 'PARA', 'DESDE', 'HACIA', 'SOBRE', 'AL', 'EL', 'LA', 'LOS', 'LAS', 'UN', 'UNA', 'DE', 'DEL', 'ES', 'SE'], true)) {
+            return null;
+        }
+        if (preg_match('/\b(DERIVAD[OA]|TRANSFERID[OA]|REFERID[OA]|TRASLADAD[OA]|CAJA\s+(?:BANCARIA|NACIONAL|PETROLERA|CNS|CORDES|COSSMIL)|SEGURO\s+SOCIAL|CIUDAD\s+DE|HOSPITAL|CLINICA|QUIROFANO|POSTCIRUGIA|POSCIRUGIA|POSTOPERATORIO|POSOPERATORIO|TOLERA|DIETA|BLANDA|HIPOGRASA|EVOLUCION|DIAGNOSTIC\w*|INGRESA|EGRESA|ACTUALMENTE|ESTABLE|HEMODINAMIC\w*|VENTILAD[OA]|INTUBAD[OA]|EXTUBAD[OA]|FALLEC\w*|OBITO|MASCULIN[OA]|FEMENIN[OA]|CONSCIENTE|ORIENTAD[OA]|ANOS|MESES|SERVICIO|TERAPIA|INTENSIVA|UTI|UCI|PISO|SALA|CURSA|PRESENTA|REFIERE|CUADRO|CLINIC[OA]|HISTORIA|IDENTIFICACION)\b/u', $up)) {
+            return null;
+        }
+        return $up;
+    }
+
+    private static function namesShareToken(?string $nameA, ?string $nameB): bool
+    {
+        if (!$nameA || !$nameB) {
+            return false;
+        }
+        $stop = ['DE', 'LA', 'DEL', 'LOS', 'LAS', 'Y'];
+        $ta = array_values(array_filter(explode(' ', norm_upper($nameA)), static fn(string $t): bool => strlen($t) >= 2 && !in_array($t, $stop, true)));
+        $tb = array_values(array_filter(explode(' ', norm_upper($nameB)), static fn(string $t): bool => strlen($t) >= 2 && !in_array($t, $stop, true)));
+        if (!$ta || !$tb) {
+            return false;
+        }
+        if (array_intersect($ta, $tb)) {
+            return true;
+        }
+        foreach ($ta as $a) {
+            if (strlen($a) >= 4) {
+                foreach ($tb as $b) {
+                    if (strlen($b) >= 4 && (substr($a, 0, 4) === substr($b, 0, 4) || str_contains($b, $a) || str_contains($a, $b))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     public static function parseDocument(string $filename, string $bytes, ?int $folderYear = null, ?int $folderMonth = null): array
@@ -81,46 +155,80 @@ class ClinicalParser
         }
 
         $lines = array_values(array_filter(array_map('trim', preg_split('/\R/', $text) ?: []), fn($l) => $l !== ''));
-        $firstLines = implode("\n", array_slice($lines, 0, 4));
-        $role = self::classifyRole($filename, $firstLines);
+        $roleHeadLines = implode("\n", array_slice($lines, 0, 15));
+        $dateHeadLines = implode("\n", array_slice($lines, 0, 8));
+        $role = self::classifyRole($filename, $roleHeadLines);
 
         $fnDate = self::extractDate($filename, $folderYear);
-        $txtDate = self::extractDate($firstLines, $folderYear);
-        $docDate = $txtDate ?: $fnDate;
-        if ($fnDate && $txtDate && $folderYear && $folderMonth) {
-            $fnM = (int)substr($fnDate, 5, 2);
+        $txtDate = self::extractDate($dateHeadLines, $folderYear);
+        $docDate = $fnDate ?: $txtDate;
+        if ($fnDate && $txtDate) {
+            $docDate = $fnDate;
             $fnY = (int)substr($fnDate, 0, 4);
-            $txM = (int)substr($txtDate, 5, 2);
             $txY = (int)substr($txtDate, 0, 4);
-            $fnOk = ($fnY === $folderYear && $fnM === $folderMonth) || ($folderMonth === 1 && $fnY === $folderYear - 1 && $fnM === 12);
-            $txOk = ($txY === $folderYear && $txM === $folderMonth) || ($folderMonth === 1 && $txY === $folderYear - 1 && $txM === 12);
-            if ($fnOk && !$txOk) {
-                $docDate = $fnDate;
+            if ($folderYear && $folderMonth) {
+                $fnM = (int)substr($fnDate, 5, 2);
+                $txM = (int)substr($txtDate, 5, 2);
+                $fnOk = ($fnY === $folderYear && $fnM === $folderMonth) || ($folderMonth === 1 && $fnY === $folderYear - 1 && $fnM === 12);
+                $txOk = ($txY === $folderYear && $txM === $folderMonth) || ($folderMonth === 1 && $txY === $folderYear - 1 && $txM === 12);
+                if ($fnOk && !$txOk) {
+                    $docDate = $fnDate;
+                } elseif ($txOk && !$fnOk) {
+                    $docDate = $txtDate;
+                } elseif ($fnY === $folderYear && $txY !== $folderYear) {
+                    $docDate = $fnDate;
+                } elseif ($txY === $folderYear && $fnY !== $folderYear) {
+                    $docDate = $txtDate;
+                }
             }
         }
 
-        $headBlock = implode(' ', array_slice($lines, 0, 25));
+        $headBlock = implode(' ', array_slice($lines, 0, 30));
         $name = null;
         $age = null;
         $origin = null;
         $dayOfStay = null;
         $docId = null;
 
-        if (preg_match('/(?:Paciente|Nombre(?:\s+y\s+apellido)?s?)\s*:?\s+([A-ZÁÉÍÓÚÑÜa-záéíóúñü\s]{4,70}?)(?:\s+de\s+(\d{1,3})\s*a[ñn]os|,|\s+cursa|\s+ingresa|\s+con\s+C\.?I\.?)/iu', $headBlock, $mp)) {
-            $cand = trim(preg_replace('/\s+/', ' ', $mp[1]) ?? $mp[1], " .:-");
-            $candUp = norm_upper($cand);
-            if (count(explode(' ', $candUp)) >= 2 && !preg_match('/^(EN|CON|QUE|DEL|CURSA|INGRESA)\b/', $candUp)) {
-                $name = $candUp;
+        $namePatterns = [
+            '/(?:Nombre(?:\s+y\s+apellido)?s?|Apellidos?\s+y\s+nombres?)\s*:?\s+([A-ZÁÉÍÓÚÑÜa-záéíóúñü\s\-]{4,75}?)(?:\s+de\s+(\d{1,3})\s*a[ñn]os|,|\.|;|\s+cursa|\s+ingresa|\s+con\s+C\.?I\.?|\s+edad|\s+sexo|\s+H\.?C\.?|$)/iu',
+            '/(?:IDENTIFICACI[OÓ]N\s+(?:DEL\s+)?PACIENTE\s*:?\s*)?(?:Paciente|Nombre)\s*:?\s+([A-ZÁÉÍÓÚÑÜa-záéíóúñü\s\-]{4,75}?)(?:\s+de\s+(\d{1,3})\s*a[ñn]os|,|\.|;|\s+cursa|\s+ingresa|\s+procedente|\s+derivad|\s+con\s+(?:C\.?I\.?|H\.?C\.?)|\s+sexo|\s+edad|$)/iu',
+        ];
+        foreach ($namePatterns as $rx) {
+            if (preg_match_all($rx, $headBlock, $allMatches, PREG_SET_ORDER)) {
+                foreach ($allMatches as $mp) {
+                    $candUp = self::cleanAndValidatePatientName($mp[1] ?? '');
+                    if ($candUp !== null && $name === null) {
+                        $name = $candUp;
+                    }
+                    if ($age === null && !empty($mp[2]) && (int)$mp[2] > 0 && (int)$mp[2] <= 115) {
+                        $age = (int)$mp[2];
+                    }
+                }
             }
-            if (!empty($mp[2]) && (int)$mp[2] > 0 && (int)$mp[2] <= 115) {
-                $age = (int)$mp[2];
+            if ($name !== null) {
+                break;
             }
         }
-        if ($age === null && preg_match('/\bde\s+(\d{1,3})\s*a[ñn]os\b/iu', $headBlock, $ma) && (int)$ma[1] <= 115) {
+        if ($name === null) {
+            $maxLines = min(20, count($lines) - 1);
+            for ($i = 0; $i < $maxLines; $i++) {
+                if (preg_match('/^(?:IDENTIFICACI[OÓ]N\s+(?:DEL\s+)?PACIENTE|PACIENTE|NOMBRE(?:\s+COMPLETO|\s+Y\s+APELLIDOS?)?)\s*:?$/iu', $lines[$i])) {
+                    $candUp = self::cleanAndValidatePatientName($lines[$i + 1]);
+                    if ($candUp !== null) {
+                        $name = $candUp;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($age === null && preg_match('/\b(?:de|edad\s*:?)\s+(\d{1,3})\s*a[ñn]os\b/iu', $headBlock, $ma) && (int)$ma[1] <= 115) {
             $age = (int)$ma[1];
         }
-        if (preg_match('/(?:procedente|ingresa)\s+(?:del?\s+servicio\s+de\s+|desde\s+(?:el\s+servicio\s+de\s+)?|de\s+(?:salas\s+de\s+)?)([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{3,45}?)(?:\s+con\s+los|\s+en\s+|\.|,|$)/iu', $headBlock, $mo)) {
+        if (preg_match('/(?:procedente|ingresa|transferid[oa]|derivad[oa]|trasladad[oa])\s+(?:del?\s+servicio\s+de\s+|desde\s+(?:el\s+servicio\s+de\s+)?|de\s+(?:salas\s+de\s+)?|de\s+)([A-ZÁÉÍÓÚÑa-záéíóúñ0-9\/\s\-]{3,55}?)(?:\s+con\s+los|\s+en\s+su|\s+para\s+|\.|,|;|$)/iu', $headBlock, $mo)) {
             $origin = trim(preg_replace('/\s+/', ' ', $mo[1]) ?? $mo[1], " .:-");
+        } elseif (preg_match('/\b(postoperatorio|posoperatorio|post\s+operad[oa])\b.{0,35}\b(?:cirugia|quirofano)\b/iu', $headBlock)) {
+            $origin = 'Quirófano';
         }
         if (preg_match('/cursa\s+(?:su\s+)?(\d{1,3})(?:ro|do|to|vo|mo|no|°|º)?\s+d[ií]a\s+de\s+internaci[oó]n/iu', $headBlock, $md)) {
             $dayOfStay = (int)$md[1];
@@ -133,6 +241,9 @@ class ClinicalParser
         $diagnoses = self::extractDiagnoses($lines);
         $low = norm_lower($text);
         $lowFn = norm_lower($filename);
+        $lowNoRiskDeath = (string)preg_replace('/\b(?:riesgo(?:\s+inminente|\s+elevado|\s+alto)?\s+de|posibilidad\s+de|escenario\s+de|probable|eventual)\s+fallecimiento\b/', ' ', $low);
+        $lowCleanAlta = (string)preg_replace('/\b(?:sin\s+(?:criterio|criterios|posibilidad)\s+de|no\s+(?:amerita|candidato\s+a|en\s+condiciones\s+de)|probable|posible|pendiente\s+(?:de\s+)?|evaluar(?:\s+para)?|valorar(?:\s+para)?|futuro|eventual)\s+(?:su\s+)?(?:alta|traslado|egreso)\b|\b(?:fibrilacion\s+auricular\s+(?:con|de)|hemorragia\s+digestiva|obstruccion\s+intestinal)\s+alta\b/', ' ', $low);
+        $altaBodyRx = '/\b((?:dad[oa]|se\s+(?:decide|indica|otorga|autoriza|da))\s+(?:su\s+)?alta(?:\s+(?:medica|hospitalaria|de\s+(?:salas\s+de\s+)?u\.?[ct]\.?i\.?|por\s+u\.?[ct]\.?i\.?|por\s+terapia\s+intensiva|por\s+unidad\s+de\s+cuidados\s+intensivos))?|alta\s+(?:medica|hospitalaria|de\s+(?:salas\s+de\s+)?u\.?[ct]\.?i\.?|por\s+u\.?[ct]\.?i\.?|por\s+terapia\s+intensiva|por\s+unidad\s+de\s+cuidados\s+intensivos|u\.?c\.?i\.?|u\.?t\.?i\.?)|es\s+trasladad[oa]\s+a\s+(?:pisos?|salas?(?:\s+generales|\s+comunes)?|domicilio|servicio\s+de)|se\s+traslada\s+a\s+(?:pisos?|salas?(?:\s+generales|\s+comunes)?|domicilio)|(?:pasa|paso|egresa)\s+a\s+(?:pisos?|salas?(?:\s+generales|\s+comunes)?|hospitalizacion|terapia\s+intermedia|ucim|domicilio)|indicaciones\s+(?:de\s+)?alta\s+de\s+u\.?[ct]\.?i\.?|nota\s+de\s+alta|resumen\s+de\s+egreso|condiciones\s+de\s+alta)\b/';
 
         return [
             'filename' => $filename,
@@ -146,11 +257,11 @@ class ClinicalParser
             'origin_service' => $origin,
             'document_id' => $docId,
             'day_of_stay' => $dayOfStay,
-            'is_postoperative' => (bool)preg_match('/\b(postoperatorio|post operatorio|posquirurgico|postquirurgico|quirofano|po inmediato|po mediato|post angioplastia|cirugia cardiaca)\b/', substr($low, 0, 2500)),
+            'is_postoperative' => (bool)preg_match('/\b(postoperatorio|post operatorio|posoperatorio|post opertorio|posoperado|post operado|posquirurgico|postquirurgico|quirofano|po inmediato|po mediato|p\.o\.?\s*(?:inmediato|mediato|alejado)?|post angioplastia|cirugia cardiaca)\b/', substr($low, 0, 3500)),
             'diagnoses' => $diagnoses,
-            'declared_death' => ($role === 'DEFUNCION') || (bool)preg_match('/\b(se declara defuncion|certificado de defuncion|paciente fallece|fallecio|nota de defuncion|parada cardiorrespiratoria irreversible)\b/', $low),
-            'declared_alta_solicitada' => (bool)preg_match('/\b(alta solicitada|alta voluntaria|alta a solicitud)\b/', $lowFn . ' ' . $low),
-            'declared_alta' => ($role === 'ALTA') || (bool)preg_match('/\b(dada de alta de uci|dado de alta de uci|alta de uci|alta medica|alta hospitalaria)\b/', $low),
+            'declared_death' => ($role === 'DEFUNCION') || (bool)preg_match('/\b(se declara defuncion|certificado de defuncion|paciente fallece|fallecio|nota de defuncion|parada cardiorrespiratoria irreversible|se constata(?:\s+su)?\s+fallecimiento|fallecimiento\s+a\s+(?:las\s+|horas)|diagnosticos?\s+de\s+defuncion)\b/', $lowNoRiskDeath),
+            'declared_alta_solicitada' => (bool)preg_match('/\b(alta solicitada|alta voluntaria|alta a solicitud|retiro voluntario)\b/', $lowFn . ' ' . $low),
+            'declared_alta' => ($role === 'ALTA') || ($role !== 'ADMISION' && (bool)preg_match($altaBodyRx, $lowCleanAlta)),
         ];
     }
 
@@ -172,6 +283,16 @@ class ClinicalParser
         return 'UNKNOWN';
     }
 
+    private static function isDiagHeader(string $up): bool
+    {
+        if (mb_strlen($up, 'UTF-8') > 90) {
+            return false;
+        }
+        return (bool)preg_match('/^(?:(?:[IVX]+|\d+)\s*[\.\-\)]+\s*)?(?:DIAGNOSTIC[OA](?:\(S\)|S)?(?:\s+[A-Z0-9\.\(\)\/\- ]{0,60})?|IMPRESION\s+DIAGNOSTICA)\s*:?$/', $up)
+            || (bool)preg_match('/DIAGNOSTIC[OA](?:\(S\)|S)?\s*(?:ACTUAL\w*|DE\s+INGRESO|DE\s+EGRESO|UTI\s+EGRESO|CLINICOS|DEFINITIVOS)?(?:\s*\([^)]*\))?\s*[\.:]?$/', $up)
+            || str_contains($up, 'SIGUIENTES DIAGNOSTICOS');
+    }
+
     private static function extractDiagnoses(array $lines): array
     {
         $diagnoses = [];
@@ -179,22 +300,26 @@ class ClinicalParser
         foreach ($lines as $ln) {
             $up = norm_upper($ln);
             if (!$capturing) {
-                if (preg_match('/DIAGNOSTICOS?\s*(ACTUALES|DE\s+INGRESO|DE\s+EGRESO|CLINICOS|DEFINITIVOS)?\s*:?$/', $up)
-                    || str_contains($up, 'SIGUIENTES DIAGNOSTICOS')
-                    || preg_match('/^(?:[IVX]+\s*[\.\-]+\s*)?DIAGNOSTICOS?\b/', $up)) {
+                if (self::isDiagHeader($up)) {
                     $capturing = true;
                     if (str_contains($ln, ':')) {
                         $tail = trim(explode(':', $ln, 2)[1]);
-                        if (strlen($tail) > 3 && !preg_match('/^(DE|ACTUALES)$/', norm_upper($tail))) {
+                        if (strlen($tail) > 3 && !preg_match('/^(DE|ACTUALES|UTI|UCI)$/', norm_upper($tail))) {
                             $diagnoses[] = $tail;
                         }
                     }
                 }
             } else {
-                if (preg_match('/^(?:[IVX]+\s*[\.\-]+\s*)?(?:PROBLEMAS\s+ACTIVOS|PROBLEMAS\s+ESPECIFICOS|LABORATORIO|EXAMENES|GASOMETRIA|ELECTROCARDIOGRAMA|REVISION\s+POR\s+SISTEMAS|PLAN\b|INDICACIONES|CONDUCTA|TRATAMIENTO|MEDICACION|DR\.|DRA\.|EVOLUCION|RESUMEN|INTERCONSULTA)/', $up)) {
+                if (self::isDiagHeader($up)) {
+                    continue;
+                }
+                if (preg_match('/^(?:(?:[IVX]+|\d+)\s*[\.\-\)]+\s*)?(?:PROBLEMAS\s+ACTIVOS|PROBLEMAS\s+ESPECIFICOS|LABORATORIO|EXAMENES|GASOMETRIA|ELECTROCARDIOGRAMA|REVISION\s+POR\s+SISTEMAS|PLAN\b|INDICACIONES|CONDUCTA|TRATAMIENTO|MEDICACION|DR\.|DRA\.|EVOLUCION|RESUMEN|INTERCONSULTA|MOTIVO\s+DE\s+INTERNACION|ESTADO\s+INICIAL|DIAS\s+DE\s+INTERNACION)/', $up)) {
                     break;
                 }
-                if (strlen($ln) > 220 && !preg_match('/^(\d+[\.\)\-]|[•●\-*])/', $ln)) {
+                if (mb_strlen($ln, 'UTF-8') > 500 && !preg_match('/^(\d+[\.\)\-]|[•●\-*])/', $ln)) {
+                    break;
+                }
+                if (preg_match('/^(?:PACIENTE\s+(?:CON|QUE|DE)|SE\s+DECLARA|SE\s+REALIZA|ACTUALMENTE|AL\s+MOMENTO)\b/', $up) && mb_strlen($ln, 'UTF-8') > 100) {
                     break;
                 }
                 $cleaned = trim(preg_replace('/^(?:\d+[\.\)\-\s]+|[•●\-*]+\s*)/u', '', $ln) ?? $ln);
@@ -202,7 +327,7 @@ class ClinicalParser
                 if (mb_strlen($cleaned, 'UTF-8') >= 3) {
                     $diagnoses[] = $cleaned;
                 }
-                if (count($diagnoses) >= 15) {
+                if (count($diagnoses) >= 20) {
                     break;
                 }
             }
@@ -233,12 +358,26 @@ class ClinicalParser
         elseif ($evoDocs) $closeDoc = end($evoDocs);
         else $closeDoc = end($parsedDocs) ?: null;
 
-        $patientName = $folderPatientName;
+        $folderCleanOk = self::cleanAndValidatePatientName($folderPatientName) ?? $folderPatientName;
+        $candidateNames = [];
         foreach (array_merge([$admDoc, $closeDoc], $parsedDocs) as $d) {
             if ($d && !empty($d['patient_name'])) {
-                $patientName = $d['patient_name'];
-                break;
+                $candidateNames[] = $d['patient_name'];
             }
+        }
+        $patientName = null;
+        if ($folderCleanOk && count(explode(' ', $folderCleanOk)) >= 2) {
+            foreach ($candidateNames as $cn) {
+                if (self::namesShareToken($cn, $folderCleanOk)) {
+                    $patientName = $cn;
+                    break;
+                }
+            }
+            if ($patientName === null) {
+                $patientName = $folderCleanOk;
+            }
+        } else {
+            $patientName = $candidateNames[0] ?? $folderPatientName;
         }
         $age = null;
         $docId = null;
@@ -299,6 +438,27 @@ class ClinicalParser
                 if ($d['diagnoses']) { $disDx = $d['diagnoses']; break; }
             }
         }
+
+        $postopRx = '/\b(p\.?o\.?|po\.?|posoperatorio|postoperatorio|post\s+operatorio|posoperado|post\s+operado|post\s+opertorio|reemplazo|recambio|plastia|revascularizacion|bypass|by\s+pass|puente\s+(?:arterial|venoso|aortocoronario)|craneotomia|craniectomia)\b/i';
+        $admHasPostop = (bool)array_filter($admDx, fn($x) => preg_match($postopRx, norm_lower((string)$x)));
+        $isPostop = (bool)array_filter($parsedDocs, fn($d) => $d['is_postoperative']);
+        if (!$admHasPostop) {
+            $admSeen = array_flip(array_map('norm_upper', $admDx));
+            $promoted = [];
+            foreach ($parsedDocs as $d) {
+                if ($d === $admDoc) continue;
+                foreach ($d['diagnoses'] as $dxLine) {
+                    if (preg_match($postopRx, norm_lower($dxLine)) && !isset($admSeen[norm_upper($dxLine)])) {
+                        $promoted[] = $dxLine;
+                        $admSeen[norm_upper($dxLine)] = true;
+                    }
+                }
+            }
+            if ($promoted) {
+                $isPostop = true;
+                $admDx = array_merge($promoted, $admDx);
+            }
+        }
         if (!$admDx && !$disDx) {
             $reasons[] = 'No se detectaron diagnósticos estructurados';
         }
@@ -322,7 +482,7 @@ class ClinicalParser
             'age_years' => $age,
             'sex' => $sex,
             'origin_service' => $origin,
-            'is_postoperative' => (bool)array_filter($parsedDocs, fn($d) => $d['is_postoperative']),
+            'is_postoperative' => $isPostop,
             'admission_date' => $admDate,
             'discharge_date' => $disDate,
             'los_days' => $los,

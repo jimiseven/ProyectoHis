@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Optional
 
-from clinical_parser import ParsedDocument, parse_document, summarize_episode
+from clinical_parser import (
+    BAD_FOLDER_PATIENT_NAMES,
+    ParsedDocument,
+    clean_and_validate_patient_name,
+    names_share_token,
+    parse_document,
+    summarize_episode,
+)
 from inventory import PatientMonthFolder
 from readers import DocComReader
 from taxonomy import CategoryRule, phonetic_tokens
@@ -59,10 +66,25 @@ def _month_index(year: Optional[int], month: Optional[int]) -> Optional[int]:
 
 
 def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBundle) -> bool:
-    """Decide if two folders of the same patient represent one stay crossing month boundary."""
-    # Identical clinical documents copied between months -> definitely same stay
+    """Decide if two bundles of the same patient belong to the same ICU stay."""
+    # Standalone follow-up INFORME MEDICO written right at or before prev discharge belongs to prev stay
+    if all(d.role == "INFORME" for d in next_b.docs):
+        if prev_b.max_date and next_b.min_date and (next_b.min_date - prev_b.max_date).days <= 3:
+            return True
+
+    # Identical clinical docs copied across folders -> same stay if dates overlap or gap <= 14d
     if prev_b.md5s & next_b.md5s:
-        return True
+        if prev_b.max_date and next_b.min_date:
+            if (next_b.min_date - prev_b.max_date).days <= 14:
+                return True
+        else:
+            return True
+
+    # Separate stays when there is an explicit >7-day clinical gap
+    if prev_b.max_date and next_b.min_date:
+        gap = (next_b.min_date - prev_b.max_date).days
+        if gap > 7:
+            return False
 
     m1 = _month_index(prev_b.folder.year, prev_b.folder.month)
     m2 = _month_index(next_b.folder.year, next_b.folder.month)
@@ -75,17 +97,68 @@ def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBu
         return False
 
     # Adjacent month (month_diff == 1):
-    # If next folder does NOT have a new admission note, it's a continuation
-    if not next_b.has_admission:
-        return True
-
-    # If dates are contiguous (<= 2 days gap) and prev folder didn't formally close before next started
     if prev_b.max_date and next_b.min_date:
         gap = (next_b.min_date - prev_b.max_date).days
-        if -5 <= gap <= 2 and not prev_b.has_formal_close:
+        if prev_b.has_formal_close and gap > 1:
+            return False
+        if next_b.has_admission and (gap > 2 or prev_b.has_formal_close):
+            return False
+        if -15 <= gap <= 7:
             return True
+        return False
 
+    if not next_b.has_admission:
+        return True
     return False
+
+
+def _split_bundle_on_internal_gap(bundle: ParsedFolderBundle) -> list[ParsedFolderBundle]:
+    """Split a single folder only when clinical stay docs show a genuine >7-day readmission gap."""
+    dated = sorted([d for d in bundle.docs if d.doc_date is not None], key=lambda d: (d.doc_date, 0 if d.role == "ADMISION" else 1))
+    undated = [d for d in bundle.docs if d.doc_date is None]
+    if len(dated) < 2:
+        return [bundle]
+
+    fy = bundle.folder.year
+    # Keep non-INFORME dated clinical notes from within +/-1 year of folder for gap detection
+    clinical_dated = [
+        d for d in dated
+        if d.role != "INFORME" and (fy is None or abs(d.doc_date.year - fy) <= 1)
+    ]
+    if len(clinical_dated) < 2:
+        return [bundle]
+
+    chunks: list[list[ParsedDocument]] = [[clinical_dated[0]]]
+    for doc in clinical_dated[1:]:
+        prev_doc = chunks[-1][-1]
+        gap = (doc.doc_date - prev_doc.doc_date).days
+        prev_closed = any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in chunks[-1])
+        if gap > 7 and (prev_closed or doc.role == "ADMISION"):
+            chunks.append([doc])
+        else:
+            chunks[-1].append(doc)
+
+    if len(chunks) == 1:
+        return [bundle]
+
+    # Attach INFORME/historical/undated docs cleanly to the nearest matching chunk (or last chunk)
+    extra_docs = [d for d in dated if d not in clinical_dated] + undated
+    chunks[-1].extend(extra_docs)
+    out: list[ParsedFolderBundle] = []
+    for ch in chunks:
+        c_dates = [d.doc_date for d in ch if d.doc_date is not None]
+        out.append(
+            ParsedFolderBundle(
+                folder=bundle.folder,
+                docs=ch,
+                min_date=min(c_dates) if c_dates else None,
+                max_date=max(c_dates) if c_dates else None,
+                has_admission=any(d.role == "ADMISION" for d in ch),
+                has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in ch),
+                md5s={d.entry.md5 for d in ch},
+            )
+        )
+    return out
 
 
 def build_episodes(
@@ -102,23 +175,28 @@ def build_episodes(
                 parse_document(entry, folder.year, folder.month, doc_reader=doc_reader)
             )
         dates = [d.doc_date for d in parsed_docs if d.doc_date is not None]
-        bundles.append(
-            ParsedFolderBundle(
-                folder=folder,
-                docs=parsed_docs,
-                min_date=min(dates) if dates else None,
-                max_date=max(dates) if dates else None,
-                has_admission=any(d.role == "ADMISION" for d in parsed_docs),
-                has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in parsed_docs),
-                md5s={d.entry.md5 for d in parsed_docs},
-            )
+        raw_bundle = ParsedFolderBundle(
+            folder=folder,
+            docs=parsed_docs,
+            min_date=min(dates) if dates else None,
+            max_date=max(dates) if dates else None,
+            has_admission=any(d.role == "ADMISION" for d in parsed_docs),
+            has_formal_close=any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in parsed_docs),
+            md5s={d.entry.md5 for d in parsed_docs},
         )
+        bundles.extend(_split_bundle_on_internal_gap(raw_bundle))
 
     # Cluster folders by patient identity across all months/years
     patient_clusters: list[dict[str, Any]] = []
     for b in bundles:
-        # Use internal parsed name if reliable, else cleaned folder name
-        rep_name = next((d.patient_name for d in b.docs if d.patient_name), None) or b.folder.patient_name_clean
+        # Use internal parsed name if folder is generic wrapper (ALTAS/FEBRERO/Nueva carpeta) or overlaps folder
+        raw_fld = b.folder.patient_name_clean
+        fld_clean = None if raw_fld in BAD_FOLDER_PATIENT_NAMES else (clean_and_validate_patient_name(raw_fld) or raw_fld)
+        doc_names = [d.patient_name for d in b.docs if d.patient_name]
+        if fld_clean and len(fld_clean.split()) >= 2:
+            rep_name = next((n for n in doc_names if names_share_token(n, fld_clean)), None) or fld_clean
+        else:
+            rep_name = doc_names[0] if doc_names else raw_fld
         best_cluster = None
         best_score = 0.0
         best_level = "NONE"
@@ -146,6 +224,7 @@ def build_episodes(
             )
 
     episodes_out: list[dict[str, Any]] = []
+    seen_episode_keys: dict[str, int] = {}
     cross_month_merged = 0
     cross_month_md5_deduped = 0
 
@@ -153,9 +232,9 @@ def build_episodes(
         items = sorted(
             cluster["bundles"],
             key=lambda x: (
+                x[0].min_date or date(x[0].folder.year or 1900, x[0].folder.month or 1, 1),
                 x[0].folder.year or 0,
                 x[0].folder.month or 0,
-                x[0].min_date or date(1900, 1, 1),
             ),
         )
 
@@ -189,7 +268,10 @@ def build_episodes(
                     all_docs.append(doc)
 
             first_folder = grp[0][0].folder
-            ep_key = folder_paths[0]
+            base_ep_key = folder_paths[0]
+            seen_cnt = seen_episode_keys.get(base_ep_key, 0) + 1
+            seen_episode_keys[base_ep_key] = seen_cnt
+            ep_key = base_ep_key if seen_cnt == 1 else f"{base_ep_key}#{seen_cnt}"
             ep = summarize_episode(
                 episode_key=ep_key,
                 folder_paths=folder_paths,
@@ -200,6 +282,7 @@ def build_episodes(
                 year=first_folder.year,
                 month=first_folder.month,
                 duplicate_files_skipped=dup_count,
+                in_altas_subdir=any(x[0].folder.in_altas_subdir for x in grp),
             )
             ep["canonical_patient_key"] = " ".join(phonetic_tokens(cluster["canonical_name"]))
             ep["is_readmission"] = idx > 0

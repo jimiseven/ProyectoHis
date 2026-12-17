@@ -142,7 +142,7 @@ require __DIR__ . '/includes/header.php';
 
   <?php if ($docs): ?>
     <details style="margin-top:10px;">
-      <summary style="cursor:pointer;font-weight:600;color:#334155;">Archivos vinculados (<?= count($docs) ?>, duplicados omitidos: <?= (int)$ep['duplicate_files_skipped'] ?>)</summary>
+      <summary style="cursor:pointer;font-weight:600;color:var(--text);">Archivos vinculados (<?= count($docs) ?>, duplicados omitidos: <?= (int)$ep['duplicate_files_skipped'] ?>)</summary>
       <ul style="font-size:0.85rem;">
         <?php foreach ($docs as $doc): ?>
           <li><span class="badge badge-gray"><?= h($doc['doc_role']) ?></span> <?= h($doc['doc_date'] ?: 's/f') ?> — <code><?= h($doc['rel_path'] ?: $doc['filename']) ?></code></li>
@@ -153,7 +153,7 @@ require __DIR__ . '/includes/header.php';
 
   <?php if ($ep['clinical_excerpt']): ?>
     <details style="margin-top:8px;">
-      <summary style="cursor:pointer;font-weight:600;color:#334155;">Ver extracto clínico de admisión / alta</summary>
+      <summary style="cursor:pointer;font-weight:600;color:var(--text);">Ver extracto clínico de admisión / alta</summary>
       <pre class="excerpt" style="margin-top:8px;"><?= h($ep['clinical_excerpt']) ?></pre>
     </details>
   <?php endif; ?>

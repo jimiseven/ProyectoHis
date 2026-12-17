@@ -100,7 +100,7 @@ def match_diagnosis_categories(
     diagnosis_text: str, rules: list[CategoryRule]
 ) -> tuple[list[str], list[str], bool]:
     """Return (matched_categories, matched_keywords, is_cardiac_surgery) for a diagnosis."""
-    text_norm = norm_lower(diagnosis_text)
+    text_norm = re.sub(r"\briesgo\s+de\s+acv\b", " ", norm_lower(diagnosis_text))
     categories: list[str] = []
     keywords: list[str] = []
     is_cardiac = False

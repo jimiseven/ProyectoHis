@@ -9,6 +9,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
+from readers import read_document_bytes
 from taxonomy import clean_folder_patient_name, norm_upper
 
 
@@ -93,6 +94,8 @@ def is_ignored_path(rel_path: str) -> bool:
     fname = parts[-1]
     if fname.startswith("~$") or fname.startswith("."):
         return True
+    if "CONSENTIMIENTO" in norm_upper(fname):
+        return True
     ext = os.path.splitext(fname)[1].lower()
     if ext not in VALID_DOC_EXTS:
         return True
@@ -110,7 +113,7 @@ def _extract_patient_folder(parts: list[str]) -> tuple[str, bool]:
     #   PACIENTES UTI ... / 2024 / EVOLUCIONES / 10. OCTUBRE / MELVY RIOS / file.docx
     #   1. ENERO / ALTAS / JUAN PEREZ / JUAN PEREZ - copia / file.docx
     in_altas = any(
-        re.search(r"\bALTA?S?\b|\bDEFUNCION", norm_upper(p)) for p in parts[:-1]
+        re.search(r"\bALTAS?\b|\bDEFUNCION\w*", norm_upper(p)) for p in parts[:-1]
     )
     # Find index after month folder (or after EVOLUCIONES/INDICACIONES)
     start_idx = 0
@@ -186,7 +189,28 @@ def scan_source(source_path: str) -> tuple[list[PatientMonthFolder], dict[str, i
             m_date = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})", fname)
             if m_date:
                 ind_dates_by_key.setdefault((year, month, patient_clean), []).append(fname)
-            continue
+            up_fn = norm_upper(fname)
+            rescue_ind = bool(
+                re.search(
+                    r"\b(ALTA|EGRESO|EPICRISIS|DEFUN\w*|OBITO|FALLEC\w*|TRASLADO|ADMISION|INGRESO)\b",
+                    up_fn,
+                )
+            )
+            if not rescue_ind and fname.lower().endswith((".docx", ".pdf")):
+                try:
+                    txt_hdr = read_document_bytes(fname, data)
+                    hdr_lines = "\n".join(ln.strip()[:120] for ln in txt_hdr.splitlines() if ln.strip())
+                    head10 = norm_upper("\n".join(hdr_lines.splitlines()[:10]))
+                    if re.search(
+                        r"\b(INDICACIONES\s+(?:DE\s+)?ALTA|ALTA\s+(?:DE\s+)?(?:U\.?C\.?I\.?|U\.?T\.?I\.?)|EGRESO\s+DE\s+U[CT]I|EPICRISIS|DEFUN\w*|OBITO|FALLEC\w*|TRASLADO\s+A\s+(?:PISO|SALAS?)|SOLICITUD\s+DE\s+ALTA|ALTA\s+VOLUNTARIA|ALTA\s+SOLICITADA)\b",
+                        head10,
+                    ):
+                        rescue_ind = True
+                except Exception:
+                    rescue_ind = False
+            if not rescue_ind:
+                continue
+            stats["indicaciones_clinical_rescued"] = stats.get("indicaciones_clinical_rescued", 0) + 1
 
         stats["evoluciones_files_kept"] += 1
         key = (year, month, patient_clean)

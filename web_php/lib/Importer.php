@@ -20,7 +20,7 @@ class Importer
 
     public static function classifyDiagnosis(string $dxText, array $rules): array
     {
-        $norm = norm_lower($dxText);
+        $norm = preg_replace('/\briesgo\s+de\s+acv\b/', ' ', norm_lower($dxText)) ?? norm_lower($dxText);
         $cats = [];
         $kws = [];
         $isCardiac = false;
@@ -104,7 +104,7 @@ class Importer
 
             if (!$isCardiac && !empty($ep['clinical_excerpt'])) {
                 [$catsExtra, $kwsExtra, $cardExtra] = self::classifyDiagnosis(
-                    mb_substr((string)$ep['clinical_excerpt'], 0, 3000, 'UTF-8'),
+                    mb_substr((string)$ep['clinical_excerpt'], 0, 6000, 'UTF-8'),
                     array_values(array_filter($rules, fn($r) => !empty($r['is_cardiac_surgery'])))
                 );
                 if ($cardExtra) {
@@ -116,7 +116,9 @@ class Importer
                 }
             }
 
-            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true);
+            $postopRegex = '/\b(p\.?o\.?|po\.?|posoperatorio|postoperatorio|post\s+operatorio|posoperado|post\s+operado|post\s+opertorio|postquirurgico|posquirurgico|quirofano|post\s+angioplastia)\b/';
+            $dxBlob = norm_lower((string)($ep['primary_diagnosis'] ?? '') . ' ' . implode(' ', $admDx) . ' ' . implode(' ', $disDx));
+            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true) || (bool)preg_match($postopRegex, $dxBlob);
             $epKeyRaw = $ep['episode_key'] ?? ($patientId . '_' . ($ep['admission_date'] ?? date('Y-m-d')) . '_' . substr(md5(json_encode($ep)), 0, 8));
             $epKey = clip_str((string)$epKeyRaw, 255) ?? ($patientId . '_' . substr(md5(json_encode($ep)), 0, 12));
 
@@ -223,18 +225,21 @@ class Importer
         }
         try {
         $rules = self::loadKeywordRules($pdo);
-        $episodes = $pdo->query('SELECT id, clinical_excerpt, is_postoperative FROM episodes')->fetchAll();
+        $episodes = $pdo->query('SELECT id, primary_diagnosis, clinical_excerpt, is_postoperative FROM episodes')->fetchAll();
         $dxStmt = $pdo->prepare('SELECT id, raw_text FROM diagnoses WHERE episode_id = ?');
         $updDx = $pdo->prepare('UPDATE diagnoses SET matched_categories = ?, matched_keywords = ? WHERE id = ?');
         $updEp = $pdo->prepare('UPDATE episodes SET categories_cache = ?, keywords_cache = ?, is_cardiac_surgery = ?, is_postoperative = ? WHERE id = ?');
 
+        $postopRegex = '/\b(p\.?o\.?|po\.?|posoperatorio|postoperatorio|post\s+operatorio|posoperado|post\s+operado|post\s+opertorio|postquirurgico|posquirurgico|quirofano|post\s+angioplastia)\b/';
         $count = 0;
         foreach ($episodes as $ep) {
             $dxStmt->execute([$ep['id']]);
             $allCats = [];
             $allKws = [];
             $isCardiac = false;
+            $dxTexts = [];
             foreach ($dxStmt->fetchAll() as $dx) {
+                $dxTexts[] = (string)$dx['raw_text'];
                 [$cats, $kws, $card] = self::classifyDiagnosis($dx['raw_text'], $rules);
                 if ($card) $isCardiac = true;
                 foreach ($cats as $c) if (!in_array($c, $allCats, true)) $allCats[] = $c;
@@ -245,9 +250,15 @@ class Importer
                     $dx['id'],
                 ]);
             }
+            if (!$isCardiac && !empty($ep['primary_diagnosis'])) {
+                [$catsP, $kwsP, $cardP] = self::classifyDiagnosis((string)$ep['primary_diagnosis'], $rules);
+                if ($cardP) $isCardiac = true;
+                foreach ($catsP as $c) if (!in_array($c, $allCats, true)) $allCats[] = $c;
+                foreach ($kwsP as $k) if (!in_array($k, $allKws, true)) $allKws[] = $k;
+            }
             if (!$isCardiac && !empty($ep['clinical_excerpt'])) {
                 [$cEx, $kEx, $cardEx] = self::classifyDiagnosis(
-                    mb_substr((string)$ep['clinical_excerpt'], 0, 3000, 'UTF-8'),
+                    mb_substr((string)$ep['clinical_excerpt'], 0, 6000, 'UTF-8'),
                     array_values(array_filter($rules, fn($r) => !empty($r['is_cardiac_surgery'])))
                 );
                 if ($cardEx) {
@@ -256,7 +267,8 @@ class Importer
                     $allKws = array_values(array_unique(array_merge($allKws, $kEx)));
                 }
             }
-            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true);
+            $dxBlob = norm_lower((string)($ep['primary_diagnosis'] ?? '') . ' ' . implode(' ', $dxTexts));
+            $isPostop = !empty($ep['is_postoperative']) || $isCardiac || in_array('Postoperatorio General', $allCats, true) || (bool)preg_match($postopRegex, $dxBlob);
             $updEp->execute([
                 clip_str(implode(', ', $allCats), 500) ?? '',
                 clip_str(implode(', ', $allKws), 500) ?? '',

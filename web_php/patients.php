@@ -3,6 +3,7 @@ require_once __DIR__ . '/config/database.php';
 require_once __DIR__ . '/config/auth.php';
 require_once __DIR__ . '/lib/Helpers.php';
 require_once __DIR__ . '/lib/Importer.php';
+require_once __DIR__ . '/lib/DxStats.php';
 require_once __DIR__ . '/lib/XlsxWriter.php';
 
 require_login();
@@ -35,6 +36,33 @@ $month = trim((string)($_GET['month'] ?? ''));
 $monthTo = trim((string)($_GET['month_to'] ?? ''));
 $alertFilter = trim((string)($_GET['alert'] ?? ''));
 $onlyRepeats = !empty($_GET['repeats']);
+$ageMin = (isset($_GET['age_min']) && trim((string)$_GET['age_min']) !== '' && is_numeric($_GET['age_min']))
+    ? (string)max(0, (int)$_GET['age_min']) : '';
+$ageMax = (isset($_GET['age_max']) && trim((string)$_GET['age_max']) !== '' && is_numeric($_GET['age_max']))
+    ? (string)max(0, (int)$_GET['age_max']) : '';
+$losMin = (isset($_GET['los_min']) && trim((string)$_GET['los_min']) !== '' && is_numeric($_GET['los_min']))
+    ? (string)max(0, (int)$_GET['los_min']) : '';
+$losMax = (isset($_GET['los_max']) && trim((string)$_GET['los_max']) !== '' && is_numeric($_GET['los_max']))
+    ? (string)max(0, (int)$_GET['los_max']) : '';
+$originService = trim((string)($_GET['origin_service'] ?? ''));
+$extraEpFilters = [
+    'age_min' => $ageMin,
+    'age_max' => $ageMax,
+    'los_min' => $losMin,
+    'los_max' => $losMax,
+    'origin_service' => $originService,
+];
+$hasExtraEpFilters = ($ageMin !== '' || $ageMax !== '' || $losMin !== '' || $losMax !== '' || $originService !== '');
+$pidsRaw = trim((string)($_GET['pids'] ?? ''));
+$pidFilter = [];
+if ($pidsRaw !== '') {
+    foreach (explode(',', $pidsRaw) as $pPart) {
+        $pInt = (int)trim($pPart);
+        if ($pInt > 0) {
+            $pidFilter[$pInt] = $pInt;
+        }
+    }
+}
 $sortMode = (string)($_GET['sort'] ?? 'episodes_desc');
 if (!in_array($sortMode, ['episodes_desc', 'admission_desc', 'admission_asc', 'los_desc', 'name_asc'], true)) {
     $sortMode = 'episodes_desc';
@@ -50,7 +78,7 @@ foreach ($ruleRows as $rr) {
 $yearFilterActive = ($year !== '' && ctype_digit($year));
 $mFromValid = ($month !== '' && ctype_digit($month) && (int)$month >= 1 && (int)$month <= 12);
 $mToValid = ($monthTo !== '' && ctype_digit($monthTo) && (int)$monthTo >= 1 && (int)$monthTo <= 12);
-$epFilterActive = $yearFilterActive || $mFromValid || $mToValid;
+$epFilterActive = $yearFilterActive || $mFromValid || $mToValid || $hasExtraEpFilters;
 
 $joinType = $epFilterActive ? 'INNER JOIN' : 'LEFT JOIN';
 $sqlParams = [];
@@ -84,16 +112,32 @@ if ($mFromValid && $mToValid) {
 }
 $periodLabel = $periodParts ? implode(' · ', $periodParts) : 'Todos';
 
+$wherePidSql = '';
+if ($pidFilter) {
+    $pidList = array_values($pidFilter);
+    $wherePidSql = 'WHERE p.id IN (' . implode(',', array_fill(0, count($pidList), '?')) . ')';
+    $sqlParams = array_merge($sqlParams, $pidList);
+}
+
 $sql = "
     SELECT p.id AS p_id, p.canonical_name, p.document_id, p.sex, p.birth_year_est,
            e.id AS ep_id, e.year, e.month, e.admission_date, e.discharge_date, e.los_days,
-           e.stay_status, e.is_cardiac_surgery, e.age_at_admission, e.primary_diagnosis, e.categories_cache
+           e.stay_status, e.is_cardiac_surgery, e.is_postoperative, e.age_at_admission, e.origin_service,
+           e.primary_diagnosis, e.categories_cache, e.keywords_cache, e.clinical_excerpt
     FROM patients p
     $joinType episodes e ON $epJoinCond
+    $wherePidSql
     ORDER BY p.id ASC, COALESCE(e.admission_date, '1900-01-01') ASC, e.id ASC
 ";
 $st = $pdo->prepare($sql);
 $st->execute($sqlParams);
+
+$allEpDx = [];
+if ($q !== '') {
+    foreach ($pdo->query('SELECT episode_id, raw_text FROM diagnoses') as $dr) {
+        $allEpDx[(int)$dr['episode_id']][] = (string)$dr['raw_text'];
+    }
+}
 
 $grouped = [];
 while ($r = $st->fetch()) {
@@ -115,6 +159,7 @@ while ($r = $st->fetch()) {
             'total_los_days' => null,
             'has_death' => false,
             'is_cardiac' => false,
+            'is_postop' => false,
             'categories' => [],
             'dx_texts' => [],
             'last_primary_dx' => null,
@@ -122,6 +167,9 @@ while ($r = $st->fetch()) {
     }
 
     if ($r['ep_id'] === null) {
+        continue;
+    }
+    if ($hasExtraEpFilters && !episode_matches_extra_filters($r, $extraEpFilters)) {
         continue;
     }
 
@@ -158,6 +206,9 @@ while ($r = $st->fetch()) {
         $g['is_cardiac'] = true;
         $g['categories']['Cirugía Cardíaca'] = true;
     }
+    if (!empty($r['is_postoperative'])) {
+        $g['is_postop'] = true;
+    }
     if (!empty($r['categories_cache'])) {
         foreach (explode(',', (string)$r['categories_cache']) as $cat) {
             $cat = trim($cat);
@@ -169,12 +220,26 @@ while ($r = $st->fetch()) {
     if (!empty($r['primary_diagnosis'])) {
         $g['dx_texts'][] = (string)$r['primary_diagnosis'];
     }
+    if (!empty($r['keywords_cache'])) {
+        $g['dx_texts'][] = (string)$r['keywords_cache'];
+    }
+    if ($q !== '') {
+        foreach ($allEpDx[(int)$r['ep_id']] ?? [] as $dTxt) {
+            $g['dx_texts'][] = $dTxt;
+        }
+        if (!empty($r['clinical_excerpt'])) {
+            $g['dx_texts'][] = mb_substr((string)$r['clinical_excerpt'], 0, 3500, 'UTF-8');
+        }
+    }
     unset($g);
 }
 
-$qNorm = $q !== '' ? norm_lower($q) : '';
+$kwInfoP = expand_search_synonyms($q);
 $patients = [];
 foreach ($grouped as $p) {
+    if ($epFilterActive && $p['total_episodes'] === 0) {
+        continue;
+    }
     $cats = array_keys($p['categories']);
     if ($onlyRepeats && $p['total_episodes'] < 2) {
         continue;
@@ -185,14 +250,25 @@ foreach ($grouped as $p) {
     if ($alertFilter === 'CARDIAC' && !$p['is_cardiac']) {
         continue;
     }
-    if ($alertFilter !== '' && !in_array($alertFilter, ['DEFUNCION', 'CARDIAC'], true) && !in_array($alertFilter, $cats, true)) {
+    if ($alertFilter === 'NEURO_SURG' && (!in_array('Neurológico / Neuroquirúrgico', $cats, true) || !$p['is_postop'])) {
         continue;
     }
-    if ($qNorm !== '') {
-        $haystack = norm_lower(
-            $p['canonical_name'] . ' ' . ($p['document_id'] ?? '') . ' ' . implode(' ', $p['dx_texts']) . ' ' . implode(' ', $cats)
-        );
-        if (!str_contains($haystack, $qNorm)) {
+    if ($alertFilter === 'NEURO_NONSURG' && (!in_array('Neurológico / Neuroquirúrgico', $cats, true) || $p['is_postop'])) {
+        continue;
+    }
+    if ($alertFilter !== '' && !in_array($alertFilter, ['DEFUNCION', 'CARDIAC', 'NEURO_SURG', 'NEURO_NONSURG'], true) && !in_array($alertFilter, $cats, true)) {
+        continue;
+    }
+    if (!empty($kwInfoP['terms'])) {
+        $matchedKw = !empty($kwInfoP['include_postop']) && $p['is_postop'];
+        if (!$matchedKw) {
+            $matchedKw = identity_matches_kw((string)$p['canonical_name'], (string)($p['document_id'] ?? ''), $kwInfoP);
+        }
+        if (!$matchedKw) {
+            $clinicalTextP = implode(' ', $p['dx_texts']) . ' ' . implode(' ', $cats);
+            $matchedKw = clinical_text_matches_kw($clinicalTextP, $kwInfoP);
+        }
+        if (!$matchedKw) {
             continue;
         }
     }
@@ -223,6 +299,30 @@ usort($patients, static function (array $a, array $b) use ($sortMode): int {
             ?: strcmp($a['canonical_name'], $b['canonical_name']),
     };
 });
+
+$filterMeta = describe_active_filters([
+    'year' => $year,
+    'month' => $month,
+    'month_to' => $monthTo,
+    'q' => $q,
+    'alert' => $alertFilter,
+    'repeats' => $onlyRepeats,
+    'age_min' => $ageMin,
+    'age_max' => $ageMax,
+    'los_min' => $losMin,
+    'los_max' => $losMax,
+    'origin_service' => $originService,
+], $_GET, 'patients.php');
+$filterSummary = $filterMeta['summary'];
+$filterChips = $filterMeta['chips'];
+if ($pidFilter) {
+    $noPidsGet = $_GET;
+    unset($noPidsGet['pids'], $noPidsGet['export']);
+    $noPidsUrl = 'patients.php' . ($noPidsGet ? '?' . http_build_query($noPidsGet) : '');
+    $chipLbl = 'Subgrupo seleccionado (' . count($pidFilter) . ' pac.)';
+    array_unshift($filterChips, ['label' => $chipLbl, 'url' => $noPidsUrl]);
+    $filterSummary = $chipLbl . ($filterSummary !== 'Todos los registros (sin filtros)' ? ' · ' . $filterSummary : '');
+}
 
 $exportMode = $_GET['export'] ?? '';
 if ($exportMode === 'xlsx' || $exportMode === 'csv') {
@@ -270,21 +370,26 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
         . ($mToValid ? '-' . $monthTo : '')
         . '_' . $sortMode;
     if ($exportMode === 'xlsx') {
+        $banner = 'REPORTE DE PACIENTES UCI — Filtros: ' . $filterSummary . ' (' . count($exportRows) . ' pacientes)';
         XlsxWriter::download(
             'reporte_pacientes_uci' . $fileSuffix . '.xlsx',
             $headers,
             $exportRows,
-            [6, 12, 36, 15, 10, 8, 12, 13, 15, 15, 22, 19, 11, 42, 46]
+            [6, 12, 36, 15, 10, 8, 12, 13, 15, 15, 22, 19, 11, 42, 46],
+            $banner
         );
     }
 
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
     header('Content-Type: text/csv; charset=UTF-8');
     header('Content-Disposition: attachment; filename="reporte_pacientes_uci' . $fileSuffix . '.csv"');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, $headers);
+    fputcsv($out, $headers, ';');
     foreach ($exportRows as $er) {
-        fputcsv($out, $er);
+        fputcsv($out, $er, ';');
     }
     fclose($out);
     exit;
@@ -293,7 +398,6 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
 $exportBase = $_GET;
 unset($exportBase['export']);
 $xlsxUrl = 'patients.php?' . http_build_query(array_merge($exportBase, ['export' => 'xlsx']));
-$csvUrl = 'patients.php?' . http_build_query(array_merge($exportBase, ['export' => 'csv']));
 
 $pageTitle = 'Pacientes & Reingresos - UCI';
 require __DIR__ . '/includes/header.php';
@@ -305,79 +409,158 @@ require __DIR__ . '/includes/header.php';
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
     <a class="btn btn-success" href="<?= h($xlsxUrl) ?>">Exportar Excel (.xlsx)</a>
-    <a class="btn btn-secondary" href="<?= h($csvUrl) ?>">Exportar CSV</a>
     <a class="btn" href="import.php?tab=single">+ Nuevo Paciente</a>
   </div>
 </div>
 
+<?php
+$patPeriodMode = ($monthTo !== '') ? 'range' : (($month !== '') ? 'single' : 'all');
+$patAdvOpen = ($onlyRepeats || $sortMode !== 'episodes_desc' || $hasExtraEpFilters);
+?>
 <div class="card">
-  <form method="get" class="filters">
-    <div class="field" style="min-width:240px;">
-      <label>Buscar por nombre, CI/HCL o diagnóstico</label>
-      <input type="text" name="q" value="<?= h($q) ?>" placeholder="ej. Olga Vela, Salazar, valvular...">
+  <form method="get">
+    <?php if ($pidsRaw !== ''): ?><input type="hidden" name="pids" value="<?= h($pidsRaw) ?>"><?php endif; ?>
+    <div class="filter-grid">
+      <div class="filter-box">
+        <div class="filter-box-title">1. Periodo de Tiempo</div>
+        <div class="filters">
+          <div class="field">
+            <label>Año</label>
+            <select name="year">
+              <option value="">Todos</option>
+              <?php foreach ($yearsAvail as $y): ?>
+                <option value="<?= (int)$y ?>" <?= (string)$year === (string)$y ? 'selected' : '' ?>><?= (int)$y ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+          <div class="field">
+            <label>Tipo de periodo</label>
+            <select id="patPeriodMode" onchange="togglePatPeriodMode(this.value)">
+              <option value="all" <?= $patPeriodMode === 'all' ? 'selected' : '' ?>>Todo el año</option>
+              <option value="single" <?= $patPeriodMode === 'single' ? 'selected' : '' ?>>Un mes específico</option>
+              <option value="range" <?= $patPeriodMode === 'range' ? 'selected' : '' ?>>Rango de meses</option>
+            </select>
+          </div>
+          <div class="field" id="patMonthWrap" style="<?= $patPeriodMode === 'all' ? 'display:none;' : '' ?>">
+            <label id="patMonthLbl"><?= $patPeriodMode === 'range' ? 'Desde mes' : 'Mes' ?></label>
+            <select name="month" id="patMonth">
+              <option value="">Todos</option>
+              <?php for ($m = 1; $m <= 12; $m++): ?>
+                <option value="<?= $m ?>" <?= (string)$month === (string)$m ? 'selected' : '' ?>><?= h(month_name_es($m)) ?></option>
+              <?php endfor; ?>
+            </select>
+          </div>
+          <div class="field" id="patMonthToWrap" style="<?= $patPeriodMode === 'range' ? '' : 'display:none;' ?>">
+            <label>Hasta mes</label>
+            <select name="month_to" id="patMonthTo">
+              <option value="">—</option>
+              <?php for ($m = 1; $m <= 12; $m++): ?>
+                <option value="<?= $m ?>" <?= (string)$monthTo === (string)$m ? 'selected' : '' ?>><?= h(month_name_es($m)) ?></option>
+              <?php endfor; ?>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="filter-box">
+        <div class="filter-box-title">2. Búsqueda y Alerta / Categoría</div>
+        <div class="filters">
+          <div class="field" style="min-width:210px;flex:1;">
+            <label>Buscar por nombre, CI/HCL o diagnóstico</label>
+            <input type="text" name="q" value="<?= h($q) ?>" placeholder="ej. Olga Vela, revascularizacion, shock...">
+          </div>
+          <div class="field" style="min-width:190px;">
+            <label>Alerta / Categoría</label>
+            <select name="alert">
+              <option value="">Todas</option>
+              <option value="DEFUNCION" <?= $alertFilter === 'DEFUNCION' ? 'selected' : '' ?>>Fallecido</option>
+              <option value="CARDIAC" <?= $alertFilter === 'CARDIAC' ? 'selected' : '' ?>>Cirugía Cardíaca</option>
+              <option value="NEURO_SURG" <?= $alertFilter === 'NEURO_SURG' ? 'selected' : '' ?>>Neurológico Quirúrgico</option>
+              <option value="NEURO_NONSURG" <?= $alertFilter === 'NEURO_NONSURG' ? 'selected' : '' ?>>Neurológico No Quirúrgico</option>
+              <?php foreach ($ruleRows as $rr): ?>
+                <option value="<?= h($rr['category_name']) ?>" <?= $alertFilter === $rr['category_name'] ? 'selected' : '' ?>><?= h($rr['category_name']) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+        </div>
+      </div>
     </div>
-    <div class="field">
-      <label>Año</label>
-      <select name="year">
-        <option value="">Todos</option>
-        <?php foreach ($yearsAvail as $y): ?>
-          <option value="<?= (int)$y ?>" <?= (string)$year === (string)$y ? 'selected' : '' ?>><?= (int)$y ?></option>
+
+    <details class="adv-filters" <?= $patAdvOpen ? 'open' : '' ?>>
+      <summary>3. Filtros clínicos avanzados y orden (Edad, Estadía, Procedencia, Repetidos)</summary>
+      <div class="filters">
+        <div class="field" style="min-width:110px;">
+          <label>Edad mínima</label>
+          <input type="number" name="age_min" min="0" max="120" value="<?= h($ageMin) ?>" placeholder="Ej. 18">
+        </div>
+        <div class="field" style="min-width:110px;">
+          <label>Edad máxima</label>
+          <input type="number" name="age_max" min="0" max="120" value="<?= h($ageMax) ?>" placeholder="Ej. 85">
+        </div>
+        <div class="field" style="min-width:110px;">
+          <label>Estadía mín. (días)</label>
+          <input type="number" name="los_min" min="0" max="365" value="<?= h($losMin) ?>" placeholder="Ej. 1">
+        </div>
+        <div class="field" style="min-width:110px;">
+          <label>Estadía máx. (días)</label>
+          <input type="number" name="los_max" min="0" max="365" value="<?= h($losMax) ?>" placeholder="Ej. 30">
+        </div>
+        <div class="field" style="min-width:190px;">
+          <label>Servicio de Procedencia</label>
+          <select name="origin_service">
+            <option value="">Todos</option>
+            <?php foreach (origin_service_options() as $origOpt): ?>
+              <option value="<?= h($origOpt) ?>" <?= $originService === $origOpt ? 'selected' : '' ?>><?= h($origOpt) ?></option>
+            <?php endforeach; ?>
+          </select>
+        </div>
+        <div class="field">
+          <label>Ordenar reporte por</label>
+          <select name="sort">
+            <option value="episodes_desc" <?= $sortMode === 'episodes_desc' ? 'selected' : '' ?>>Más ingresos primero</option>
+            <option value="admission_desc" <?= $sortMode === 'admission_desc' ? 'selected' : '' ?>>Último ingreso (Reciente → Antiguo)</option>
+            <option value="admission_asc" <?= $sortMode === 'admission_asc' ? 'selected' : '' ?>>Último ingreso (Antiguo → Reciente)</option>
+            <option value="los_desc" <?= $sortMode === 'los_desc' ? 'selected' : '' ?>>Mayor estadía en UTI</option>
+            <option value="name_asc" <?= $sortMode === 'name_asc' ? 'selected' : '' ?>>Nombre (A–Z)</option>
+          </select>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;padding:8px 4px;font-weight:600;font-size:0.9rem;">
+          <input type="checkbox" name="repeats" value="1" <?= $onlyRepeats ? 'checked' : '' ?>> Solo Repetidos (≥ 2 ingresos)
+        </label>
+      </div>
+    </details>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <button type="submit" class="btn">Aplicar Filtros</button>
+      <a href="patients.php" class="btn btn-secondary">Ver Todos</a>
+    </div>
+
+    <?php if ($filterChips): ?>
+      <div class="active-chips">
+        <span class="sub" style="font-weight:600;margin-right:4px;">Filtros activos:</span>
+        <?php foreach ($filterChips as $ch): ?>
+          <span class="chip"><?= h($ch['label']) ?> <a href="<?= h($ch['url']) ?>" title="Quitar filtro">×</a></span>
         <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="field">
-      <label>Mes (o Desde)</label>
-      <select name="month">
-        <option value="">Todos</option>
-        <?php for ($m = 1; $m <= 12; $m++): ?>
-          <option value="<?= $m ?>" <?= (string)$month === (string)$m ? 'selected' : '' ?>><?= h(month_name_es($m)) ?></option>
-        <?php endfor; ?>
-      </select>
-    </div>
-    <div class="field">
-      <label>Mes Hasta (rango)</label>
-      <select name="month_to">
-        <option value="">Solo ese mes</option>
-        <?php for ($m = 1; $m <= 12; $m++): ?>
-          <option value="<?= $m ?>" <?= (string)$monthTo === (string)$m ? 'selected' : '' ?>><?= h(month_name_es($m)) ?></option>
-        <?php endfor; ?>
-      </select>
-    </div>
-    <div class="field">
-      <label>Alerta / Categoría</label>
-      <select name="alert">
-        <option value="">Todas</option>
-        <option value="DEFUNCION" <?= $alertFilter === 'DEFUNCION' ? 'selected' : '' ?>>Fallecido</option>
-        <option value="CARDIAC" <?= $alertFilter === 'CARDIAC' ? 'selected' : '' ?>>Cirugía Cardíaca</option>
-        <?php foreach ($ruleRows as $rr): ?>
-          <option value="<?= h($rr['category_name']) ?>" <?= $alertFilter === $rr['category_name'] ? 'selected' : '' ?>><?= h($rr['category_name']) ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="field">
-      <label>Ordenar reporte por</label>
-      <select name="sort">
-        <option value="episodes_desc" <?= $sortMode === 'episodes_desc' ? 'selected' : '' ?>>Más ingresos primero</option>
-        <option value="admission_desc" <?= $sortMode === 'admission_desc' ? 'selected' : '' ?>>Último ingreso (Reciente → Antiguo)</option>
-        <option value="admission_asc" <?= $sortMode === 'admission_asc' ? 'selected' : '' ?>>Último ingreso (Antiguo → Reciente)</option>
-        <option value="los_desc" <?= $sortMode === 'los_desc' ? 'selected' : '' ?>>Mayor estadía en UTI</option>
-        <option value="name_asc" <?= $sortMode === 'name_asc' ? 'selected' : '' ?>>Nombre (A–Z)</option>
-      </select>
-    </div>
-    <label style="display:flex;align-items:center;gap:6px;padding:8px 4px;font-weight:600;font-size:0.9rem;">
-      <input type="checkbox" name="repeats" value="1" <?= $onlyRepeats ? 'checked' : '' ?>> Solo Repetidos (≥ 2 ingresos)
-    </label>
-    <button type="submit" class="btn">Filtrar</button>
-    <a href="patients.php" class="btn btn-secondary">Ver Todos</a>
+      </div>
+    <?php endif; ?>
   </form>
 </div>
 
 <div class="card">
-  <h3>Listado de Pacientes (<?= count($patients) ?>)</h3>
+  <div class="report-banner">
+    <div>
+      <h3 style="margin:0;">Reporte de Pacientes — <?= h($filterSummary) ?> (<?= count($patients) ?>)</h3>
+      <div class="sub">Resumen por paciente único en el periodo y filtros seleccionados.</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="btn btn-success btn-sm" href="<?= h($xlsxUrl) ?>">Exportar Excel (.xlsx)</a>
+    </div>
+  </div>
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
+          <th style="width:42px;">#</th>
           <th>ID</th>
           <th>Nombre</th>
           <th>Sexo</th>
@@ -392,10 +575,11 @@ require __DIR__ . '/includes/header.php';
       </thead>
       <tbody>
         <?php if (!$patients): ?>
-          <tr><td colspan="10" class="sub">No hay pacientes que coincidan con los filtros seleccionados.</td></tr>
+          <tr><td colspan="11" class="sub">No hay pacientes que coincidan con los filtros seleccionados.</td></tr>
         <?php else: ?>
-          <?php foreach ($patients as $p): ?>
+          <?php foreach ($patients as $pIdx => $p): ?>
             <tr>
+              <td class="sub"><?= $pIdx + 1 ?></td>
               <td>#<?= (int)$p['id'] ?></td>
               <td>
                 <strong><a href="patient_detail.php?id=<?= (int)$p['id'] ?>"><?= h($p['canonical_name']) ?></a></strong>
@@ -460,4 +644,28 @@ require __DIR__ . '/includes/header.php';
     <button type="submit" class="btn btn-danger">Fusionar Pacientes</button>
   </form>
 </div>
+<script>
+function togglePatPeriodMode(mode) {
+  const mWrap = document.getElementById('patMonthWrap');
+  const mToWrap = document.getElementById('patMonthToWrap');
+  const mSel = document.getElementById('patMonth');
+  const mToSel = document.getElementById('patMonthTo');
+  const mLbl = document.getElementById('patMonthLbl');
+  if (mode === 'all') {
+    mWrap.style.display = 'none';
+    mToWrap.style.display = 'none';
+    mSel.value = '';
+    mToSel.value = '';
+  } else if (mode === 'single') {
+    mWrap.style.display = '';
+    mToWrap.style.display = 'none';
+    mToSel.value = '';
+    mLbl.textContent = 'Mes';
+  } else {
+    mWrap.style.display = '';
+    mToWrap.style.display = '';
+    mLbl.textContent = 'Desde mes';
+  }
+}
+</script>
 <?php require __DIR__ . '/includes/footer.php'; ?>

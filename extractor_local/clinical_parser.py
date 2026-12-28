@@ -661,6 +661,13 @@ def parse_document(
     )
     declared_alta = role == "ALTA" or (
         role != "ADMISION" and bool(re.search(alta_body_rx, low_clean_alta))
+    ) or bool(
+        re.search(
+            r"\b(?:alta\s+por\s+(?:u\.?[ct]\.?i\.?|terapia\s+intensiva|unidad\s+de\s+cuidados\s+intensivos)|"
+            r"(?:se\s+(?:decide|otorga|indica)|dad[oa])\s+(?:su\s+)?alta\s+(?:por|de)\s+(?:u\.?[ct]\.?i\.?|terapia\s+intensiva)|"
+            r"pasa\s+a\s+salas(?:\s+generales)?)\b",
+            low_clean_alta,
+        )
     )
 
     return ParsedDocument(

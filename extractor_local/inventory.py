@@ -127,7 +127,7 @@ def _extract_patient_folder(parts: list[str]) -> tuple[str, bool]:
     filtered: list[str] = []
     for seg in candidates:
         up = norm_upper(seg)
-        if re.fullmatch(r"(\d+[\.\s\-_]*)?(ALTA|ALTAS|DEFUNCION|DEFUNCIONES)", up):
+        if re.fullmatch(r"(\d+[\.\s\-_]*)?(ALTA|ALTAS|ALTA\s+SOLICITADA|ALTAS\s+SOLICITADAS|DEFUNCION|DEFUNCIONES|TRASLADOS?)", up):
             continue
         filtered.append(seg)
     if filtered:

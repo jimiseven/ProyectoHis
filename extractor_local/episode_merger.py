@@ -115,14 +115,16 @@ def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBu
                 if len(prev_b.docs) <= 2 and all(d.role in {"ADMISION", "INFORME"} for d in prev_b.docs):
                     return True
 
-    # Separate stays when there is an explicit >7-day clinical gap
+    # Separate stays when there is an explicit >7-day clinical gap (except unclosed same-month notes e.g. SANDRA AGUIRRE 02->10/09)
+    m1 = _month_index(prev_b.folder.year, prev_b.folder.month)
+    m2 = _month_index(next_b.folder.year, next_b.folder.month)
     if prev_b.max_date and next_b.min_date:
         gap = (next_b.min_date - prev_b.max_date).days
         if gap > 7:
+            if m1 is not None and m1 == m2 and not prev_b.has_formal_close and gap <= 15:
+                return True
             return False
 
-    m1 = _month_index(prev_b.folder.year, prev_b.folder.month)
-    m2 = _month_index(next_b.folder.year, next_b.folder.month)
     if m1 is None or m2 is None:
         return False
     month_diff = m2 - m1
@@ -148,7 +150,38 @@ def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBu
 
 
 def _split_bundle_on_internal_gap(bundle: ParsedFolderBundle) -> list[ParsedFolderBundle]:
-    """Split a single folder only when clinical stay docs show a genuine >7-day readmission gap."""
+    """Split a single folder only when clinical stay docs (or standalone indications) show a genuine >7-day gap."""
+    if not bundle.docs and bundle.indications:
+        dated_inds = sorted([i for i in bundle.indications if i.get("doc_date") is not None], key=lambda i: i["doc_date"])
+        if len(dated_inds) < 2:
+            return [bundle]
+        ind_chunks: list[list[dict[str, Any]]] = [[dated_inds[0]]]
+        for ind in dated_inds[1:]:
+            if (ind["doc_date"] - ind_chunks[-1][-1]["doc_date"]).days > 7:
+                ind_chunks.append([ind])
+            else:
+                ind_chunks[-1].append(ind)
+        if len(ind_chunks) == 1:
+            return [bundle]
+        undated_inds = [i for i in bundle.indications if i.get("doc_date") is None]
+        ind_chunks[-1].extend(undated_inds)
+        out_inds: list[ParsedFolderBundle] = []
+        for ch_i in ind_chunks:
+            dts = [x["doc_date"] for x in ch_i if x.get("doc_date") is not None]
+            out_inds.append(
+                ParsedFolderBundle(
+                    folder=bundle.folder,
+                    docs=[],
+                    min_date=min(dts) if dts else None,
+                    max_date=max(dts) if dts else None,
+                    has_admission=False,
+                    has_formal_close=False,
+                    md5s={x["md5"] for x in ch_i},
+                    indications=ch_i,
+                )
+            )
+        return out_inds
+
     dated = sorted([d for d in bundle.docs if d.doc_date is not None], key=lambda d: (d.doc_date, 0 if d.role == "ADMISION" else 1))
     undated = [d for d in bundle.docs if d.doc_date is None]
     if len(dated) < 2:
@@ -237,9 +270,16 @@ def build_episodes(
                 }
             )
 
-        dates = [d.doc_date for d in parsed_docs if d.doc_date is not None]
-        if not dates:
-            dates = [i["doc_date"] for i in parsed_indications if i.get("doc_date") is not None]
+        doc_dates = [d.doc_date for d in parsed_docs if d.doc_date is not None]
+        ind_dates_all = [i["doc_date"] for i in parsed_indications if i.get("doc_date") is not None]
+        if doc_dates:
+            d_lo, d_hi = min(doc_dates), max(doc_dates)
+            dates = doc_dates + [
+                dt for dt in ind_dates_all
+                if (d_lo - dt).days <= 3 and (dt - d_hi).days <= 3
+            ]
+        else:
+            dates = ind_dates_all
         raw_bundle = ParsedFolderBundle(
             folder=folder,
             docs=parsed_docs,
@@ -301,15 +341,43 @@ def build_episodes(
                 x[0].min_date or date(x[0].folder.year or 1900, x[0].folder.month or 1, 1),
                 x[0].folder.year or 0,
                 x[0].folder.month or 0,
+                0 if x[0].folder.area == "EVOLUCIONES" else 1,
             ),
         )
 
-        # Group consecutive folders belonging to the same stay
+        # Group folders belonging to the same stay (matching against any existing stay group in reverse order)
         stay_groups: list[list[tuple[ParsedFolderBundle, str, float]]] = []
         for item in items:
             b = item[0]
-            if stay_groups and _should_merge_consecutive(stay_groups[-1][-1][0], b):
-                stay_groups[-1].append(item)
+            target_sg = None
+            b_fns = {d.entry.filename.strip().lower() for d in b.docs if d.entry.filename}
+            for sg in reversed(stay_groups):
+                grp_bundles = [x[0] for x in sg]
+                last_b = grp_bundles[-1]
+                grp_min_dates = [gb.min_date for gb in grp_bundles if gb.min_date is not None]
+                grp_max_dates = [gb.max_date for gb in grp_bundles if gb.max_date is not None]
+                grp_md5s = set().union(*(gb.md5s for gb in grp_bundles))
+                grp_has_close = any(gb.has_formal_close for gb in grp_bundles)
+                grp_fns = {d.entry.filename.strip().lower() for gb in grp_bundles for d in gb.docs if d.entry.filename}
+                agg_prev = ParsedFolderBundle(
+                    folder=last_b.folder,
+                    docs=[d for gb in grp_bundles for d in gb.docs],
+                    min_date=min(grp_min_dates) if grp_min_dates else None,
+                    max_date=max(grp_max_dates) if grp_max_dates else None,
+                    has_admission=any(gb.has_admission for gb in grp_bundles),
+                    has_formal_close=grp_has_close,
+                    md5s=grp_md5s,
+                    indications=[ind for gb in grp_bundles for ind in gb.indications],
+                )
+                if _should_merge_consecutive(last_b, b) or _should_merge_consecutive(agg_prev, b):
+                    target_sg = sg
+                    break
+                if not grp_has_close and (grp_fns & b_fns):
+                    if not (agg_prev.max_date and b.min_date) or (b.min_date - agg_prev.max_date).days <= 35:
+                        target_sg = sg
+                        break
+            if target_sg is not None:
+                target_sg.append(item)
                 cross_month_merged += 1
             else:
                 stay_groups.append([item])

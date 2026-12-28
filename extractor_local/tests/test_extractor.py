@@ -326,6 +326,16 @@ IV.- DIAGNOSTICOS:
         self.assertEqual(ep_merged["discharge_date"], "2026-12-03")
         self.assertEqual(ep_merged["stay_status"], "ALTA_UCI")
 
+        # Admission note ending with explicit "Alta por UCI." (e.g. ZHANG DAOZHONG short stay)
+        import io, zipfile
+        buf_z = io.BytesIO()
+        with zipfile.ZipFile(buf_z, "w") as zf:
+            zf.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
+            zf.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>NOTA DE ADMISION UCI 30.01.25</w:t></w:r></w:p><w:p><w:r><w:t>VIII.- PLAN</w:t></w:r></w:p><w:p><w:r><w:t>Alta por UCI.</w:t></w:r></w:p></w:body></w:document>')
+        e_z = RawFileEntry("2025/01/ZHANG/adm.docx", "NOTA DE ADMISION UCI 30.01.25.docx", ".docx", len(buf_z.getvalue()), "hz1", buf_z.getvalue(), "EVOLUCIONES")
+        pd_z = parse_document(e_z, 2025, 1)
+        self.assertTrue(pd_z.declared_alta)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

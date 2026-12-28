@@ -25,7 +25,7 @@ from clinical_parser import (
     resolve_doc_date,
     summarize_episode,
 )
-from episode_merger import _should_merge_consecutive, ParsedFolderBundle, names_match_score
+from episode_merger import _should_merge_consecutive, _split_bundle_on_internal_gap, ParsedFolderBundle, names_match_score
 from inventory import PatientMonthFolder, RawFileEntry
 from readers import read_document_bytes
 from run_extract import run_extraction
@@ -296,6 +296,35 @@ IV.- DIAGNOSTICOS:
         self.assertTrue(ep["has_mechanical_vent"])
         self.assertEqual(ep["indications_count"], 1)
         self.assertEqual(ep["ventilation_mode"], "VMI (Ventilación Mecánica Invasiva)")
+
+    def test_v2_preop_carryover_space_collapsed_name_and_typo_split_guard(self) -> None:
+        # Space-collapsed Spanish surname match: HECTOR POZOCADIMA vs HECTOR POZO CADIMA
+        sc, lvl = names_match_score("HECTOR POZOCADIMA", "HECTOR POZO CADIMA")
+        self.assertEqual(lvl, "EXACT_PHONETIC")
+        self.assertGreaterEqual(sc, 0.99)
+
+        # Single-folder month typo (e.g., 20-01-23 inside FEBRERO next to 20.02.23 + 21.02.23 ALTA) must NOT split unclosed orphan
+        f_feb = PatientMonthFolder(2023, 2, "EVOLUCIONES", "2023/02/CARMELO", "CARMELO ANTELO", "CARMELO ANTELO", True)
+        d_typo = ParsedDocument(RawFileEntry("2023/02/CARMELO/adm1.docx", "ADMISION 20-01-2023.docx", ".docx", 10, "m1", b"", "EVOLUCIONES"), "ADMISION", date(2023, 1, 20), "NOTA DE ADMISION", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, False)
+        d_real = ParsedDocument(RawFileEntry("2023/02/CARMELO/adm2.docx", "20.02.2023.docx", ".docx", 10, "m2", b"", "EVOLUCIONES"), "ADMISION", date(2023, 2, 20), "NOTA DE ADMISION", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, False)
+        d_alta = ParsedDocument(RawFileEntry("2023/02/CARMELO/alta.docx", "21.02.23 ALTA.docx", ".docx", 10, "m3", b"", "EVOLUCIONES"), "ALTA", date(2023, 2, 21), "NOTA DE ALTA", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, True)
+        bundle = ParsedFolderBundle(f_feb, [d_typo, d_real, d_alta], date(2023, 1, 20), date(2023, 2, 21), True, True, {"m1", "m2", "m3"})
+        self.assertEqual(len(_split_bundle_on_internal_gap(bundle)), 1)
+
+        # Pre-op/draft carryover from month M (no close) sharing filename or <=14d to month M+1 ICU admission+alta
+        f_nov = PatientMonthFolder(2026, 11, "EVOLUCIONES", "2026/11/PUMA", "FRANCISCA PUMA JUCHASARA", "FRANCISCA PUMA JUCHASARA", False)
+        f_dec = PatientMonthFolder(2026, 12, "EVOLUCIONES", "2026/12/PUMA", "FRANCISCA PUMA JUCHASARA", "FRANCISCA PUMA JUCHASARA", True)
+        d_nov = ParsedDocument(RawFileEntry("2026/11/PUMA/NOTA DE ADMISION A UCI 01.12.26.docx", "NOTA DE ADMISIÓN A UCI 01.12.26.docx", ".docx", 10, "p1", b"", "EVOLUCIONES"), "ADMISION", date(2026, 11, 20), "NOTA DE ADMISION 20/11/26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, False)
+        d_dec_adm = ParsedDocument(RawFileEntry("2026/12/PUMA/NOTA DE ADMISION A UCI 01.12.26.docx", "NOTA DE ADMISIÓN A UCI 01.12.26.docx", ".docx", 10, "p2", b"", "EVOLUCIONES"), "ADMISION", date(2026, 12, 1), "NOTA DE ADMISION 01/12/26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, False)
+        d_dec_alta = ParsedDocument(RawFileEntry("2026/12/PUMA/NOTA DE ALTA UCI 03.12.26.docx", "NOTA DE ALTA UCI 03.12.26.docx", ".docx", 10, "p3", b"", "EVOLUCIONES"), "ALTA", date(2026, 12, 3), "NOTA DE ALTA 03.12.26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, True)
+        b_nov = ParsedFolderBundle(f_nov, [d_nov], date(2026, 11, 20), date(2026, 11, 20), True, False, {"p1"})
+        b_dec = ParsedFolderBundle(f_dec, [d_dec_adm, d_dec_alta], date(2026, 12, 1), date(2026, 12, 3), True, True, {"p2", "p3"})
+        self.assertTrue(_should_merge_consecutive(b_nov, b_dec))
+
+        ep_merged = summarize_episode("2026/12/PUMA", ["2026/11/PUMA", "2026/12/PUMA"], "FRANCISCA PUMA JUCHASARA", [d_nov, d_dec_adm, d_dec_alta], [], load_taxonomy(), 2026, 12, 0, in_altas_subdir=True)
+        self.assertEqual(ep_merged["admission_date"], "2026-12-01")
+        self.assertEqual(ep_merged["discharge_date"], "2026-12-03")
+        self.assertEqual(ep_merged["stay_status"], "ALTA_UCI")
 
 
 if __name__ == "__main__":

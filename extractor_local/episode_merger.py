@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Optional
@@ -31,11 +32,19 @@ def names_match_score(name_a: str, name_b: str) -> tuple[float, str]:
     if toks_a == toks_b:
         return 1.0, "EXACT_PHONETIC"
 
+    common = toks_a & toks_b
+    rem_a = sorted(toks_a - common)
+    rem_b = sorted(toks_b - common)
+    if common and (
+        (len(rem_a) == 1 and len(rem_b) == 2 and rem_a[0] in (rem_b[0] + rem_b[1], rem_b[1] + rem_b[0]))
+        or (len(rem_b) == 1 and len(rem_a) == 2 and rem_b[0] in (rem_a[0] + rem_a[1], rem_a[1] + rem_a[0]))
+    ):
+        return 0.99, "EXACT_PHONETIC"
+
     key_a = " ".join(sorted(toks_a))
     key_b = " ".join(sorted(toks_b))
     ratio = difflib.SequenceMatcher(None, key_a, key_b).ratio()
 
-    common = toks_a & toks_b
     # Subset match like "WALKER BUSTAMANTE GARCIA" vs "RAMIRO WALKER BUSTAMANTE GARCIA"
     if len(common) >= 2 and (toks_a <= toks_b or toks_b <= toks_a):
         return max(ratio, 0.90), "SUBSET_TOKENS"
@@ -92,6 +101,20 @@ def _should_merge_consecutive(prev_b: ParsedFolderBundle, next_b: ParsedFolderBu
         else:
             return True
 
+    # Unclosed pre-op/draft carryover into the following month's ICU admission+alta (e.g. PUMA JUCHASARA / VEGA CABA)
+    if not prev_b.has_formal_close:
+        prev_fn = {d.entry.filename.strip().lower() for d in prev_b.docs if d.entry.filename}
+        next_fn = {d.entry.filename.strip().lower() for d in next_b.docs if d.entry.filename}
+        if prev_fn & next_fn:
+            if not (prev_b.max_date and next_b.min_date) or (next_b.min_date - prev_b.max_date).days <= 35:
+                return True
+        m1_tmp = _month_index(prev_b.folder.year, prev_b.folder.month)
+        m2_tmp = _month_index(next_b.folder.year, next_b.folder.month)
+        if m1_tmp is not None and m2_tmp is not None and (m2_tmp - m1_tmp) == 1:
+            if prev_b.max_date and next_b.min_date and -15 <= (next_b.min_date - prev_b.max_date).days <= 14:
+                if len(prev_b.docs) <= 2 and all(d.role in {"ADMISION", "INFORME"} for d in prev_b.docs):
+                    return True
+
     # Separate stays when there is an explicit >7-day clinical gap
     if prev_b.max_date and next_b.min_date:
         gap = (next_b.min_date - prev_b.max_date).days
@@ -145,7 +168,7 @@ def _split_bundle_on_internal_gap(bundle: ParsedFolderBundle) -> list[ParsedFold
         prev_doc = chunks[-1][-1]
         gap = (doc.doc_date - prev_doc.doc_date).days
         prev_closed = any(d.role in {"ALTA", "DEFUNCION"} or d.declared_death or d.declared_alta for d in chunks[-1])
-        if gap > 7 and (prev_closed or doc.role == "ADMISION"):
+        if gap > 7 and prev_closed:
             chunks.append([doc])
         else:
             chunks[-1].append(doc)

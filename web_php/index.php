@@ -182,6 +182,7 @@ $readmissions = 0;
 $deaths = 0;
 $cardiacCount = 0;
 $postopCount = 0;
+$pendingAltaCount = 0;
 $losList = [];
 $ages = [];
 $monthlyCounts = [];
@@ -194,6 +195,7 @@ foreach ($episodes as $ep) {
     if ($ep['stay_status'] === 'DEFUNCION') $deaths++;
     if ($ep['is_cardiac_surgery']) $cardiacCount++;
     if ($ep['is_postoperative']) $postopCount++;
+    if (empty($ep['has_formal_alta']) || $ep['stay_status'] === 'SIN_NOTA_ALTA') $pendingAltaCount++;
     $epLos = compute_episode_los_days($ep['admission_date'] ?? null, $ep['discharge_date'] ?? null, $ep['los_days'] ?? null);
     if ($epLos !== null) $losList[] = $epLos;
     if ($ep['age_at_admission'] !== null) $ages[] = (int)$ep['age_at_admission'];
@@ -294,14 +296,21 @@ $pageTitle = 'Dashboard Estadístico - UCI';
 $wideContainer = true;
 require __DIR__ . '/includes/header.php';
 ?>
-<div class="page-head" style="margin-bottom:12px;">
-  <div>
+<div class="page-head" style="margin-bottom:12px;flex-wrap:wrap;gap:12px;">
+  <div style="flex:1;min-width:320px;">
     <h1>Dashboard Estadístico UCI <span class="badge badge-blue" style="vertical-align:middle;">v2 · Control por Notas de Alta</span></h1>
     <div class="sub">Contabilización mensual y diagnósticos priorizados según Nota de Alta / Defunción (respaldo Admisión) + Indicaciones y Soporte Vital.</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-    <a class="btn btn-success" href="?<?= h(http_build_query(array_merge($_GET, ['export' => 'xlsx']))) ?>">Exportar Excel (.xlsx)</a>
-    <a class="btn" href="import.php">+ Subir Pacientes / Lote</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;justify-content:flex-end;">
+    <?php
+      $ctrlNavQ = [];
+      if ($year !== '') $ctrlNavQ['year'] = $year;
+      if ($month !== '' && $monthTo === '') $ctrlNavQ['month'] = $month;
+      $ctrlNavUrl = 'control_fechas.php' . ($ctrlNavQ ? '?' . http_build_query($ctrlNavQ) : '');
+    ?>
+    <a class="btn btn-secondary btn-sm" style="white-space:nowrap;" href="<?= h($ctrlNavUrl) ?>">Control Altas<?= $pendingAltaCount > 0 ? ' (' . $pendingAltaCount . ')' : '' ?></a>
+    <a class="btn btn-success btn-sm" style="white-space:nowrap;" href="?<?= h(http_build_query(array_merge($_GET, ['export' => 'xlsx']))) ?>">Exportar Excel (.xlsx)</a>
+    <a class="btn btn-sm" style="white-space:nowrap;" href="import.php">+ Subir Pacientes / Lote</a>
   </div>
 </div>
 
@@ -685,9 +694,13 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
     <?php if ($totalEpisodes > 0 && !empty($dxStats['therapy_stats'])): $thS = $dxStats['therapy_stats']; ?>
     <details class="collapsible-section" id="secTerapiasAltas" <?= ($therapy !== '' || $hasAlta !== '') ? 'open' : '' ?>>
       <summary>
-        <span>Control de Notas de Alta y Soporte Vital / Indicaciones (<?= (int)$thS['formal_alta']['count'] ?> con alta formal · <?= (int)$thS['vasoactives']['count'] ?> vasoactivos · <?= (int)$thS['antibiotics']['count'] ?> antibióticos · <?= (int)$thS['ventilation']['count'] ?> VM)</span>
+        <span>Control de Notas de Alta y Soporte Vital / Indicaciones (<?= (int)$thS['formal_alta']['count'] ?> con alta formal · <?= $pendingAltaCount ?> sin nota alta · <?= (int)$thS['vasoactives']['count'] ?> vasoactivos · <?= (int)$thS['antibiotics']['count'] ?> antibióticos · <?= (int)$thS['ventilation']['count'] ?> VM)</span>
         <span class="summary-hint">clic para expandir / minimizar</span>
       </summary>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:4px 0 10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <span class="sub" style="margin:0;font-size:0.82rem;">Revisa y edita manualmente la fecha exacta de <strong>ingreso</strong> y <strong>alta</strong> de los pacientes pendientes o con discrepancias documentales.</span>
+        <a class="btn btn-sm" href="<?= h($ctrlNavUrl) ?>">Abrir Control Ingreso / Alta →</a>
+      </div>
       <div class="grid-2" style="gap:10px;margin-top:6px;">
         <div>
           <strong>Vasoactivos (<?= (int)$thS['vasoactives']['count'] ?> pac.)</strong>
@@ -833,7 +846,7 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
           <tr>
             <th class="col-num" style="width:48px;">#</th>
             <th style="width:168px;">Paciente</th>
-            <th style="width:92px;">Fechas / Días</th>
+            <th style="width:108px;">Ingreso / Alta</th>
             <th>Diagnóstico Principal</th>
             <th style="width:52px;">Ficha</th>
           </tr>
@@ -857,8 +870,14 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
                 </div>
               </td>
               <td>
-                <div style="white-space:nowrap;font-size:0.78rem;"><?= h($ep['admission_date'] ?: '—') ?></div>
-                <div class="sub" style="white-space:nowrap;font-size:0.73rem;">Alta: <?= h($ep['discharge_date'] ?: '—') ?></div>
+                <?php
+                  $admMissing = empty($ep['admission_date']);
+                  $disMissing = empty($ep['discharge_date']);
+                  $epNoAlta = empty($ep['has_formal_alta']) || $ep['stay_status'] === 'SIN_NOTA_ALTA';
+                ?>
+                <div class="cf-dash-date<?= $admMissing ? ' is-missing' : '' ?>"><span class="cf-inline-lbl">Ing:</span><?= $admMissing ? 'FALTA' : h(format_date_es($ep['admission_date'])) ?></div>
+                <div class="cf-dash-date<?= $disMissing ? ' is-missing' : ($epNoAlta ? ' is-pending' : '') ?>"><span class="cf-inline-lbl">Alta:</span><?= $disMissing ? 'FALTA' : h(format_date_es($ep['discharge_date'])) ?></div>
+                <?php if ($epNoAlta): ?><div class="cf-dash-date is-pending" style="font-size:0.7rem;">Sin nota alta</div><?php endif; ?>
                 <?php if ($epLos !== null): ?><div class="sub" style="font-size:0.73rem;"><strong><?= $epLos ?>d</strong></div><?php endif; ?>
               </td>
               <td>

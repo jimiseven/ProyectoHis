@@ -771,6 +771,12 @@ def summarize_episode(
             all_dates.append(ind_dt)
 
     if adm_doc and adm_doc.doc_date:
+        # If an unclosed draft/pre-op admission sits >7d before the real ICU admission with no clinical notes in between, anchor on the later ICU admission
+        dated_adms = [d for d in adm_docs if d.doc_date is not None]
+        if len(dated_adms) >= 2 and (dated_adms[-1].doc_date - dated_adms[0].doc_date).days > 7:
+            middle_activity = any(dated_adms[0].doc_date < dt < dated_adms[-1].doc_date for dt in all_dates)
+            if not middle_activity:
+                adm_doc = dated_adms[-1]
         adm_cands = [adm_doc.doc_date]
         for dt in all_dates:
             if 0 < (adm_doc.doc_date - dt).days <= 5:

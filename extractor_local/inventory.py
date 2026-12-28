@@ -150,11 +150,18 @@ def _iter_source_files(source_path: str) -> Iterable[tuple[str, bytes]]:
         root_name = os.path.basename(root_abs)
         for cur_root, _, files in os.walk(root_abs):
             for fname in files:
+                if fname.startswith("~$") or fname.startswith("."):
+                    continue
                 full = os.path.join(cur_root, fname)
                 rel = os.path.relpath(full, root_abs).replace("\\", "/")
-                # Prepend root_name so year folder like "2024" is preserved
-                with open(full, "rb") as handle:
-                    yield f"{root_name}/{rel}", handle.read()
+                full_rel = f"{root_name}/{rel}"
+                if is_ignored_path(full_rel):
+                    continue
+                try:
+                    with open(full, "rb") as handle:
+                        yield full_rel, handle.read()
+                except PermissionError:
+                    continue
     else:
         raise FileNotFoundError(f"Ruta no encontrada o formato no soportado: {source_path}")
 

@@ -1,7 +1,9 @@
 <?php
 /**
  * Configuracion de conexion para cPanel.
- * Renombra o edita config.php con tus credenciales de MySQL en cPanel.
+ * Copia este archivo a config.php con tus credenciales de MySQL en cPanel
+ * (o define UCI_DB_NAME / UCI_DB_USER / UCI_DB_PASS en variables de entorno).
+ * config.php esta excluido de Git (.gitignore) para no exponer contraseñas en GitHub.
  */
 return [
     'driver' => 'mysql', // 'mysql' para cPanel | 'sqlite' para pruebas locales sin MySQL

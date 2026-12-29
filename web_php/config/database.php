@@ -7,12 +7,36 @@ function get_app_config(): array
 {
     $cfgPath = __DIR__ . '/config.php';
     if (file_exists($cfgPath)) {
-        return require $cfgPath;
+        $cfg = require $cfgPath;
+    } else {
+        $examplePath = __DIR__ . '/config.example.php';
+        $cfg = require $examplePath;
+        // Si no se creó config.php ni variables de entorno, usar SQLite local por defecto
+        $cfg['driver'] = 'sqlite';
     }
-    $examplePath = __DIR__ . '/config.example.php';
-    $cfg = require $examplePath;
-    // Si no se creó config.php aún, usar SQLite local por defecto para pruebas inmediatas
-    $cfg['driver'] = 'sqlite';
+
+    // Permitir sobrescribir por variables de entorno (cPanel / Apache SetEnv) sin exponer claves en Git
+    $envMap = [
+        'UCI_DB_DRIVER' => 'driver',
+        'UCI_DB_HOST' => 'host',
+        'UCI_DB_PORT' => 'port',
+        'UCI_DB_NAME' => 'dbname',
+        'UCI_DB_USER' => 'username',
+        'UCI_DB_PASS' => 'password',
+    ];
+    $hasMysqlEnv = false;
+    foreach ($envMap as $envKey => $cfgKey) {
+        $val = getenv($envKey);
+        if ($val !== false && $val !== '') {
+            $cfg[$cfgKey] = $val;
+            if (in_array($envKey, ['UCI_DB_HOST', 'UCI_DB_NAME', 'UCI_DB_USER'], true)) {
+                $hasMysqlEnv = true;
+            }
+        }
+    }
+    if ($hasMysqlEnv && (getenv('UCI_DB_DRIVER') === false || getenv('UCI_DB_DRIVER') === '')) {
+        $cfg['driver'] = 'mysql';
+    }
     return $cfg;
 }
 
@@ -63,8 +87,9 @@ function get_db(): PDO
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES => false,
         ]);
+        ensure_mysql_schema($pdo);
     } catch (PDOException $e) {
-        throw new RuntimeException('No se pudo conectar a MySQL. Verifica config/config.php, que la base exista y que schema.sql haya sido importado.');
+        throw new RuntimeException('No se pudo conectar a MySQL (' . $e->getCode() . '). Verifica config/config.php, privilegios del usuario en cPanel y que la base exista.');
     }
     return $pdo;
 }
@@ -255,4 +280,71 @@ function ensure_sqlite_indexes(PDO $pdo): void
         CREATE INDEX IF NOT EXISTS idx_phase ON diagnoses(phase);
         CREATE INDEX IF NOT EXISTS idx_md5 ON episode_documents(file_md5);
     ");
+}
+
+function parse_sql_statements(string $sql): array
+{
+    $cleanLines = [];
+    foreach (preg_split('/\R/', $sql) as $line) {
+        if (preg_match('/^\s*--/', $line)) {
+            continue;
+        }
+        $cleanLines[] = $line;
+    }
+    $clean = implode("\n", $cleanLines);
+    $stmts = [];
+    foreach (explode(';', $clean) as $part) {
+        $part = trim($part);
+        if ($part !== '') {
+            $stmts[] = $part;
+        }
+    }
+    return $stmts;
+}
+
+function ensure_mysql_schema(PDO $pdo): void
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    $hasEp = $pdo->query("SHOW TABLES LIKE 'episodes'")->fetchColumn();
+    if (!$hasEp) {
+        $schemaPath = __DIR__ . '/../sql/schema.sql';
+        if (file_exists($schemaPath)) {
+            foreach (parse_sql_statements((string)file_get_contents($schemaPath)) as $sqlStmt) {
+                $pdo->exec($sqlStmt);
+            }
+        }
+        return;
+    }
+
+    $existingCols = [];
+    foreach ($pdo->query('SHOW COLUMNS FROM episodes') as $col) {
+        $existingCols[$col['Field']] = true;
+    }
+    $v2Cols = [
+        'admission_year' => 'INT NULL AFTER month',
+        'admission_month' => 'TINYINT NULL AFTER admission_year',
+        'discharge_year' => 'INT NULL AFTER admission_month',
+        'discharge_month' => 'TINYINT NULL AFTER discharge_year',
+        'has_formal_alta' => 'TINYINT(1) NOT NULL DEFAULT 0 AFTER stay_status',
+        'has_vasoactives' => 'TINYINT(1) NOT NULL DEFAULT 0 AFTER keywords_cache',
+        'vasoactives_list' => 'VARCHAR(400) NULL AFTER has_vasoactives',
+        'has_antibiotics' => 'TINYINT(1) NOT NULL DEFAULT 0 AFTER vasoactives_list',
+        'antibiotics_list' => 'VARCHAR(500) NULL AFTER has_antibiotics',
+        'has_sedoanalgesia' => 'TINYINT(1) NOT NULL DEFAULT 0 AFTER antibiotics_list',
+        'sedoanalgesia_list' => 'VARCHAR(400) NULL AFTER has_sedoanalgesia',
+        'has_mechanical_vent' => 'TINYINT(1) NOT NULL DEFAULT 0 AFTER sedoanalgesia_list',
+        'ventilation_mode' => 'VARCHAR(120) NULL AFTER has_mechanical_vent',
+        'indications_count' => 'INT NOT NULL DEFAULT 0 AFTER ventilation_mode',
+        'therapies_summary' => 'TEXT NULL AFTER indications_count',
+    ];
+    foreach ($v2Cols as $colName => $colDef) {
+        if (!isset($existingCols[$colName])) {
+            $pdo->exec("ALTER TABLE episodes ADD COLUMN $colName $colDef");
+        }
+    }
 }

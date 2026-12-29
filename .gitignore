@@ -3,7 +3,6 @@ web_php/data/*.sqlite
 web_php/data/*.sqlite-wal
 web_php/data/*.sqlite-shm
 web_php/data/tmp_jobs/
-web_php/config/config.php
 
 # Python bytecode & cache
 __pycache__/

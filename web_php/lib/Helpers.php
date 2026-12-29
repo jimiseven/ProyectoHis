@@ -699,3 +699,649 @@ function compute_episode_los_days(?string $admDate, ?string $disDate, mixed $sto
     }
     return null;
 }
+
+function format_date_es(?string $isoDate): string
+{
+    $norm = normalize_db_date($isoDate);
+    if ($norm === null) {
+        return '—';
+    }
+    return substr($norm, 8, 2) . '/' . substr($norm, 5, 2) . '/' . substr($norm, 0, 4);
+}
+
+function diff_days_abs(?string $dateA, ?string $dateB): ?int
+{
+    $a = normalize_db_date($dateA);
+    $b = normalize_db_date($dateB);
+    if ($a === null || $b === null) {
+        return null;
+    }
+    $da = DateTimeImmutable::createFromFormat('!Y-m-d', $a);
+    $db = DateTimeImmutable::createFromFormat('!Y-m-d', $b);
+    if (!$da || !$db) {
+        return null;
+    }
+    return abs((int)$da->diff($db)->format('%r%a'));
+}
+
+/**
+ * Extrae una fecha válida (YYYY-MM-DD) desde el nombre de un archivo clínico
+ * (ej. "NOTA DE ADMISIÓN A UCI 01.12.26.docx" -> "2026-12-01").
+ */
+function extract_date_from_filename(?string $filename): ?string
+{
+    if ($filename === null || trim($filename) === '') {
+        return null;
+    }
+    $base = basename($filename);
+    // YYYY-MM-DD o YYYY.MM.DD
+    if (preg_match('/(?<!\d)(20[2-3]\d)[.\-_ ](0?[1-9]|1[0-2])[.\-_ ](0?[1-9]|[12]\d|3[01])(?!\d)/', $base, $m)) {
+        $y = (int)$m[1];
+        $mo = (int)$m[2];
+        $d = (int)$m[3];
+        if (checkdate($mo, $d, $y)) {
+            return sprintf('%04d-%02d-%02d', $y, $mo, $d);
+        }
+    }
+    // DD.MM.YY o DD.MM.YYYY
+    if (preg_match('/(?<!\d)(0?[1-9]|[12]\d|3[01])[.\-_ ](0?[1-9]|1[0-2])[.\-_ ]((?:20)?[2-3]\d)(?!\d)/', $base, $m)) {
+        $d = (int)$m[1];
+        $mo = (int)$m[2];
+        $y = (int)$m[3];
+        if ($y < 100) {
+            $y += 2000;
+        }
+        if ($y >= 2020 && $y <= 2035 && checkdate($mo, $d, $y)) {
+            return sprintf('%04d-%02d-%02d', $y, $mo, $d);
+        }
+    }
+    return null;
+}
+
+/**
+ * Resuelve de forma segura la ruta local de un documento registrado en BD,
+ * restringiendo estrictamente el acceso a carpetas permitidas del proyecto.
+ */
+function resolve_local_source_doc_path(?string $relPath): ?string
+{
+    if ($relPath === null) {
+        return null;
+    }
+    $cleanRel = str_replace(['\\', "\0"], ['/', ''], trim($relPath));
+    $cleanRel = ltrim($cleanRel, '/');
+    if ($cleanRel === '' || str_contains($cleanRel, '..')) {
+        return null;
+    }
+
+    $projectRoot = dirname(__DIR__, 3); // c:/xampp/htdocs/proyectoPao
+    $allowedRoots = [];
+    foreach (['todo', 'todo 2', '2024'] as $sub) {
+        $rp = realpath($projectRoot . DIRECTORY_SEPARATOR . $sub);
+        if ($rp !== false && is_dir($rp)) {
+            $allowedRoots[] = rtrim($rp, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        }
+    }
+    if (!$allowedRoots) {
+        return null;
+    }
+
+    $relOs = str_replace('/', DIRECTORY_SEPARATOR, $cleanRel);
+    foreach ($allowedRoots as $root) {
+        $cand = realpath($root . $relOs);
+        if ($cand !== false && is_file($cand) && str_starts_with(strtolower($cand), strtolower($root))) {
+            return $cand;
+        }
+    }
+    return null;
+}
+
+/**
+ * Analiza fechas de ingreso/alta, estancia, respaldo documental, discrepancias en nombres de archivo
+ * y posibles episodios duplicados/solapados del mismo paciente (100% SQLite y MySQL compatible).
+ */
+function analyze_episode_date_control(array $ep, array $docs, array $siblings = [], array $siblingDocsById = []): array
+{
+    $epId = (int)($ep['id'] ?? 0);
+    $adm = normalize_db_date($ep['admission_date'] ?? null);
+    $dis = normalize_db_date($ep['discharge_date'] ?? null);
+    $los = compute_episode_los_days($adm, $dis, $ep['los_days'] ?? null);
+
+    $missingAdm = ($adm === null);
+    $missingDis = ($dis === null);
+    $missingAny = ($missingAdm || $missingDis);
+    $inverted = ($adm !== null && $dis !== null && $dis < $adm);
+    $status = (string)($ep['stay_status'] ?? 'SIN_NOTA_ALTA');
+    $noFormalAlta = empty($ep['has_formal_alta']) || $status === 'SIN_NOTA_ALTA';
+    $needsReview = !empty($ep['needs_review']);
+    $reviewReasons = trim((string)($ep['review_reasons'] ?? ''));
+
+    $nAdm = 0;
+    $nAlta = 0;
+    $nDef = 0;
+    $nEvo = 0;
+    $nInd = 0;
+    $nInf = 0;
+    $admDocDates = [];
+    $altaDocDates = [];
+    $allDocDates = [];
+    $myFilenames = [];
+    $fnDateMismatches = [];
+
+    foreach ($docs as $d) {
+        $role = strtoupper(trim((string)($d['doc_role'] ?? '')));
+        $dd = normalize_db_date($d['doc_date'] ?? null);
+        $fname = (string)($d['filename'] ?? '');
+        $fnameNorm = norm_lower(basename($fname));
+        if ($fnameNorm !== '') {
+            $myFilenames[$fnameNorm] = $fname;
+        }
+        $fnDate = extract_date_from_filename($fname);
+        if ($fnDate !== null && $dd !== null && $fnDate !== $dd) {
+            $fnDiff = diff_days_abs($fnDate, $dd) ?? 0;
+            $fnDateMismatches[] = [
+                'doc_id' => (int)($d['id'] ?? 0),
+                'filename' => $fname,
+                'role' => $role,
+                'fn_date' => $fnDate,
+                'doc_date' => $dd,
+                'diff_days' => $fnDiff,
+            ];
+        } elseif ($fnDate !== null && $dd === null && $adm !== null && $fnDate !== $adm && $role === 'ADMISION') {
+            $fnDiff = diff_days_abs($fnDate, $adm) ?? 0;
+            $fnDateMismatches[] = [
+                'doc_id' => (int)($d['id'] ?? 0),
+                'filename' => $fname,
+                'role' => $role,
+                'fn_date' => $fnDate,
+                'doc_date' => null,
+                'diff_days' => $fnDiff,
+            ];
+        }
+
+        if ($dd !== null) {
+            $allDocDates[] = $dd;
+        }
+        switch ($role) {
+            case 'ADMISION':
+                $nAdm++;
+                if ($dd !== null) $admDocDates[] = $dd;
+                break;
+            case 'ALTA':
+                $nAlta++;
+                if ($dd !== null) $altaDocDates[] = $dd;
+                break;
+            case 'DEFUNCION':
+                $nDef++;
+                if ($dd !== null) $altaDocDates[] = $dd;
+                break;
+            case 'EVOLUCION':
+                $nEvo++;
+                break;
+            case 'INDICACION':
+                $nInd++;
+                break;
+            default:
+                $nInf++;
+                break;
+        }
+    }
+
+    sort($allDocDates);
+    sort($admDocDates);
+    sort($altaDocDates);
+    $minAll = $allDocDates ? $allDocDates[0] : null;
+    $maxAll = $allDocDates ? $allDocDates[count($allDocDates) - 1] : null;
+    $minAdmDoc = $admDocDates ? $admDocDates[0] : null;
+    $maxAltaDoc = $altaDocDates ? $altaDocDates[count($altaDocDates) - 1] : null;
+
+    $missingDocAdm = ($nAdm === 0);
+    $missingDocAlta = ($nAlta === 0 && $nDef === 0);
+
+    $admDiff = diff_days_abs($adm, $minAll);
+    $disDiff = diff_days_abs($dis, $maxAll);
+    $admRoleDiff = diff_days_abs($adm, $minAdmDoc);
+    $disRoleDiff = diff_days_abs($dis, $maxAltaDoc);
+
+    // No duplicar el motivo genérico "Sin nota formal de alta..." dentro de discrepancia de fechas
+    $revReasonsWithoutNoAlta = trim((string)preg_replace('/sin\s+nota\s+formal\s+de\s+alta[^;]*/iu', '', $reviewReasons));
+    $revDateReason = $needsReview && $revReasonsWithoutNoAlta !== ''
+        && (bool)preg_match('/fecha|estancia|egreso|ingreso|alta|evoluci[oó]n/i', $revReasonsWithoutNoAlta);
+
+    $hasFnMismatch = !empty($fnDateMismatches);
+
+    // Detectar episodios hermanos sospechosos (solapados, misma carpeta, archivo repetido o cercanos)
+    $possibleDuplicates = [];
+    $myFolders = trim((string)($ep['folder_paths'] ?? ''));
+    foreach ($siblings as $sib) {
+        $sibId = (int)($sib['id'] ?? 0);
+        if ($sibId === 0 || $sibId === $epId) {
+            continue;
+        }
+        $sAdm = normalize_db_date($sib['admission_date'] ?? null);
+        $sDis = normalize_db_date($sib['discharge_date'] ?? null);
+        $sStatus = (string)($sib['stay_status'] ?? 'SIN_NOTA_ALTA');
+        $sNoFormal = empty($sib['has_formal_alta']) || $sStatus === 'SIN_NOTA_ALTA';
+        $sFolders = trim((string)($sib['folder_paths'] ?? ''));
+
+        $sameFolder = ($myFolders !== '' && $sFolders !== '' && $myFolders === $sFolders);
+
+        // Brecha entre el fin de uno y el inicio del otro (negativo = solapados)
+        $gapDays = null;
+        $aStart = $adm ?? $dis;
+        $aEnd = $dis ?? $adm;
+        $bStart = $sAdm ?? $sDis;
+        $bEnd = $sDis ?? $sAdm;
+        if ($aStart && $aEnd && $bStart && $bEnd) {
+            $dA1 = DateTimeImmutable::createFromFormat('!Y-m-d', $aStart);
+            $dA2 = DateTimeImmutable::createFromFormat('!Y-m-d', $aEnd);
+            $dB1 = DateTimeImmutable::createFromFormat('!Y-m-d', $bStart);
+            $dB2 = DateTimeImmutable::createFromFormat('!Y-m-d', $bEnd);
+            if ($dA1 && $dA2 && $dB1 && $dB2) {
+                if ($dA2 < $dB1) {
+                    $gapDays = (int)$dA2->diff($dB1)->format('%r%a');
+                } elseif ($dB2 < $dA1) {
+                    $gapDays = (int)$dB2->diff($dA1)->format('%r%a');
+                } else {
+                    $gapDays = -1 * (int)min($dA2, $dB2)->diff(max($dA1, $dB1))->days;
+                }
+            }
+        }
+
+        // Archivos con el mismo nombre exacto en ambos episodios (excluyendo genéricos DD.MM.YY.docx muy cortos)
+        $sharedFiles = [];
+        foreach (($siblingDocsById[$sibId] ?? []) as $sd) {
+            $sfName = (string)($sd['filename'] ?? '');
+            $sfNorm = norm_lower(basename($sfName));
+            if ($sfNorm !== '' && isset($myFilenames[$sfNorm]) && mb_strlen($sfNorm, 'UTF-8') >= 14) {
+                $sharedFiles[$sfNorm] = $sfName;
+            }
+        }
+        $sharedFilesList = array_values($sharedFiles);
+
+        // Detectar error probable de año (mismo mes/día con 1 año de diferencia)
+        $sameMonthDayDiffYear = ($aStart && $bStart && substr($aStart, 5, 5) === substr($bStart, 5, 5) && substr($aStart, 0, 4) !== substr($bStart, 0, 4));
+
+        $dupReasons = [];
+        if ($gapDays !== null && $gapDays < 0) {
+            $dupReasons[] = 'Fechas solapadas';
+        } elseif ($gapDays !== null && $gapDays === 0) {
+            $dupReasons[] = 'Mismo día de egreso / ingreso';
+        } elseif ($gapDays !== null && $gapDays <= 15) {
+            $dupReasons[] = 'Muy cercano (' . $gapDays . 'd de diferencia)';
+        }
+        if ($sameFolder) {
+            $dupReasons[] = 'Misma carpeta origen';
+        }
+        if ($sharedFilesList) {
+            $dupReasons[] = 'Comparte nombre de archivo (' . $sharedFilesList[0] . ')';
+        }
+        if ($sameMonthDayDiffYear && ($noFormalAlta || $sNoFormal)) {
+            $dupReasons[] = 'Mismo día/mes en distinto año (posible error de año)';
+        }
+        if (!$dupReasons && ($noFormalAlta !== $sNoFormal) && $gapDays !== null && $gapDays <= 45) {
+            $dupReasons[] = 'Otro episodio del paciente a ' . $gapDays . 'd (uno sin nota de alta)';
+        }
+
+        if ($dupReasons) {
+            $possibleDuplicates[] = [
+                'id' => $sibId,
+                'episode_sequence' => (int)($sib['episode_sequence'] ?? 1),
+                'admission_date' => $sAdm,
+                'discharge_date' => $sDis,
+                'los_days' => compute_episode_los_days($sAdm, $sDis, $sib['los_days'] ?? null),
+                'stay_status' => $sStatus,
+                'has_formal_alta' => !$sNoFormal,
+                'folder_paths' => $sFolders,
+                'gap_days' => $gapDays,
+                'same_folder' => $sameFolder,
+                'shared_files' => $sharedFilesList,
+                'reasons' => $dupReasons,
+            ];
+        }
+    }
+    $hasPossibleDup = !empty($possibleDuplicates);
+
+    $admAlert = null;
+    if ($missingAdm) {
+        $admAlert = 'Falta fecha de ingreso';
+    } elseif ($admDiff !== null && $admDiff > 2) {
+        $admAlert = '1er doc.: ' . format_date_es($minAll) . ' (dif. ' . $admDiff . 'd)';
+    } elseif ($admRoleDiff !== null && $admRoleDiff > 1) {
+        $admAlert = 'Doc. Adm.: ' . format_date_es($minAdmDoc) . ' (dif. ' . $admRoleDiff . 'd)';
+    } elseif ($hasFnMismatch) {
+        foreach ($fnDateMismatches as $fm) {
+            if ($fm['role'] === 'ADMISION') {
+                $admAlert = 'Nombre archivo: ' . format_date_es($fm['fn_date']) . ' ≠ ' . format_date_es($fm['doc_date'] ?? $adm);
+                break;
+            }
+        }
+    }
+
+    $disAlert = null;
+    if ($missingDis) {
+        $disAlert = 'Falta fecha de alta/egreso';
+    } elseif ($inverted) {
+        $disAlert = 'Alta anterior al ingreso';
+    } elseif ($disDiff !== null && $disDiff > 2) {
+        $disAlert = 'Últ. doc.: ' . format_date_es($maxAll) . ' (dif. ' . $disDiff . 'd)';
+    } elseif ($disRoleDiff !== null && $disRoleDiff > 1) {
+        $disAlert = 'Doc. Alta: ' . format_date_es($maxAltaDoc) . ' (dif. ' . $disRoleDiff . 'd)';
+    } elseif ($hasFnMismatch) {
+        foreach ($fnDateMismatches as $fm) {
+            if ($fm['role'] === 'ALTA' || $fm['role'] === 'DEFUNCION') {
+                $disAlert = 'Nombre archivo: ' . format_date_es($fm['fn_date']) . ' ≠ ' . format_date_es($fm['doc_date'] ?? $dis);
+                break;
+            }
+        }
+    }
+
+    $dateMismatch = $inverted
+        || ($admDiff !== null && $admDiff > 2)
+        || ($disDiff !== null && $disDiff > 2)
+        || ($admRoleDiff !== null && $admRoleDiff > 1)
+        || ($disRoleDiff !== null && $disRoleDiff > 1)
+        || $revDateReason
+        || $hasFnMismatch;
+
+    $isPending = ($missingAny || $inverted || $noFormalAlta || $dateMismatch || $hasPossibleDup);
+    $isComplete = (!$isPending && !$missingDocAdm && !$missingDocAlta && !$needsReview);
+
+    // Alertas legibles en español para la vista de detalle
+    $alerts = [];
+    if ($inverted) {
+        $alerts[] = ['level' => 'error', 'text' => 'La fecha de alta/egreso (' . format_date_es($dis) . ') es anterior a la fecha de ingreso (' . format_date_es($adm) . ').'];
+    }
+    if ($missingAdm) {
+        $alerts[] = ['level' => 'error', 'text' => 'Falta la fecha de ingreso del paciente.'];
+    }
+    if ($missingDis) {
+        $alerts[] = ['level' => 'error', 'text' => 'Falta la fecha de alta/egreso del paciente.'];
+    }
+    if ($noFormalAlta) {
+        $alerts[] = ['level' => 'warn', 'text' => 'Sin Nota de Alta ni Defunción formal en el sistema (estado: ' . stay_status_badge($status)[0] . '). Verifica si corresponde completar el alta, fusionar con otro ingreso o eliminar si es un borrador.'];
+    }
+    foreach ($possibleDuplicates as $pd) {
+        [$sLbl] = stay_status_badge($pd['stay_status']);
+        $alerts[] = [
+            'level' => 'warn',
+            'text' => 'Posible ingreso relacionado / duplicado: Episodio #' . $pd['id']
+                . ' (' . format_date_es($pd['admission_date']) . ' → ' . format_date_es($pd['discharge_date'])
+                . ', ' . $sLbl . ') — ' . implode(' · ', $pd['reasons']) . '.',
+        ];
+    }
+    foreach ($fnDateMismatches as $fm) {
+        $alerts[] = [
+            'level' => 'warn',
+            'text' => 'El archivo "' . $fm['filename'] . '" tiene fecha ' . format_date_es($fm['fn_date'])
+                . ' en su nombre, pero la fecha registrada es ' . format_date_es($fm['doc_date'] ?? $adm) . '.',
+        ];
+    }
+    if ($admDiff !== null && $admDiff > 2) {
+        $alerts[] = ['level' => 'info', 'text' => 'El primer documento tiene fecha ' . format_date_es($minAll) . ' (diferencia de ' . $admDiff . ' días respecto al ingreso ' . format_date_es($adm) . ').'];
+    } elseif ($admRoleDiff !== null && $admRoleDiff > 1) {
+        $alerts[] = ['level' => 'info', 'text' => 'La nota de admisión tiene fecha ' . format_date_es($minAdmDoc) . ' (diferencia de ' . $admRoleDiff . ' días respecto al ingreso ' . format_date_es($adm) . ').'];
+    }
+    if ($disDiff !== null && $disDiff > 2) {
+        $alerts[] = ['level' => 'info', 'text' => 'El último documento tiene fecha ' . format_date_es($maxAll) . ' (diferencia de ' . $disDiff . ' días respecto al alta ' . format_date_es($dis) . ').'];
+    } elseif ($disRoleDiff !== null && $disRoleDiff > 1) {
+        $alerts[] = ['level' => 'info', 'text' => 'La nota de alta/defunción tiene fecha ' . format_date_es($maxAltaDoc) . ' (diferencia de ' . $disRoleDiff . ' días respecto al alta ' . format_date_es($dis) . ').'];
+    }
+    if ($revDateReason) {
+        $alerts[] = ['level' => 'warn', 'text' => 'Revisión pendiente por fechas/estancia: ' . $revReasonsWithoutNoAlta];
+    }
+
+    // Fechas sugeridas para botones rápidos (deduplicadas)
+    $suggestedAdm = [];
+    $addSug = static function (array &$bucket, ?string $date, string $label) use ($adm, $dis): void {
+        if ($date === null || isset($bucket[$date])) {
+            return;
+        }
+        $bucket[$date] = ['date' => $date, 'label' => $label];
+    };
+    if ($minAdmDoc !== null && $minAdmDoc !== $adm) $addSug($suggestedAdm, $minAdmDoc, 'Doc. Admisión');
+    foreach ($fnDateMismatches as $fm) {
+        if ($fm['role'] === 'ADMISION' && $fm['fn_date'] !== $adm) {
+            $addSug($suggestedAdm, $fm['fn_date'], 'Nombre archivo Adm.');
+        }
+    }
+    if ($minAll !== null && $minAll !== $adm) $addSug($suggestedAdm, $minAll, '1er documento');
+
+    $suggestedDis = [];
+    if ($maxAltaDoc !== null && $maxAltaDoc !== $dis) $addSug($suggestedDis, $maxAltaDoc, 'Doc. Alta/Def.');
+    foreach ($fnDateMismatches as $fm) {
+        if (($fm['role'] === 'ALTA' || $fm['role'] === 'DEFUNCION') && $fm['fn_date'] !== $dis) {
+            $addSug($suggestedDis, $fm['fn_date'], 'Nombre archivo Alta');
+        }
+    }
+    if ($maxAll !== null && $maxAll !== $dis) $addSug($suggestedDis, $maxAll, 'Último documento');
+
+    $flags = [];
+    if ($inverted) {
+        $flags[] = ['key' => 'inverted', 'label' => 'Fechas invertidas', 'class' => 'badge-red'];
+    }
+    if ($missingAdm) {
+        $flags[] = ['key' => 'missing_adm', 'label' => 'Falta Ingreso', 'class' => 'badge-red'];
+    }
+    if ($missingDis) {
+        $flags[] = ['key' => 'missing_dis', 'label' => 'Falta Alta', 'class' => 'badge-red'];
+    }
+    if ($noFormalAlta) {
+        $flags[] = ['key' => 'no_formal_alta', 'label' => 'Sin Nota Alta', 'class' => 'badge-amber'];
+    }
+    if ($hasPossibleDup) {
+        $flags[] = ['key' => 'possible_dup', 'label' => 'Posible dup./rel.', 'class' => 'badge-red'];
+    }
+    if ($hasFnMismatch) {
+        $flags[] = ['key' => 'fn_mismatch', 'label' => 'Dif. nombre arch.', 'class' => 'badge-purple'];
+    }
+    if ($revDateReason && !$noFormalAlta) {
+        $flags[] = ['key' => 'rev_date', 'label' => 'Estancia estimada', 'class' => 'badge-amber'];
+    }
+    if (!$inverted && (($admDiff !== null && $admDiff > 2) || ($disDiff !== null && $disDiff > 2) || ($admRoleDiff !== null && $admRoleDiff > 1) || ($disRoleDiff !== null && $disRoleDiff > 1))) {
+        $flags[] = ['key' => 'date_mismatch', 'label' => 'Dif. fechas/docs', 'class' => 'badge-purple'];
+    }
+    if ($needsReview) {
+        $flags[] = ['key' => 'needs_review', 'label' => 'En Revisión', 'class' => 'badge-blue'];
+    }
+    if ($missingDocAdm) {
+        $flags[] = ['key' => 'missing_doc_adm', 'label' => 'Sin doc. Adm.', 'class' => 'badge-slate'];
+    }
+    if ($missingDocAlta && !$noFormalAlta) {
+        $flags[] = ['key' => 'missing_doc_alta', 'label' => 'Sin doc. Alta', 'class' => 'badge-slate'];
+    }
+
+    // Prioridad de ordenamiento (menor = más urgente)
+    $priority = 90;
+    if ($inverted || $missingAny) {
+        $priority = 10;
+    } elseif ($noFormalAlta && $hasPossibleDup) {
+        $priority = 15;
+    } elseif ($noFormalAlta && $adm === $dis) {
+        $priority = 20;
+    } elseif ($noFormalAlta) {
+        $priority = 25;
+    } elseif ($hasPossibleDup) {
+        $priority = 28;
+    } elseif ($revDateReason) {
+        $priority = 30;
+    } elseif ($dateMismatch) {
+        $priority = 40;
+    } elseif ($needsReview) {
+        $priority = 50;
+    } elseif ($missingDocAlta || $missingDocAdm) {
+        $priority = 65;
+    }
+
+    return [
+        'adm_date' => $adm,
+        'dis_date' => $dis,
+        'los_days' => $los,
+        'missing_adm' => $missingAdm,
+        'missing_dis' => $missingDis,
+        'missing_any' => $missingAny,
+        'inverted' => $inverted,
+        'no_formal_alta' => $noFormalAlta,
+        'needs_review' => $needsReview,
+        'rev_date_reason' => $revDateReason,
+        'has_fn_mismatch' => $hasFnMismatch,
+        'fn_date_mismatches' => $fnDateMismatches,
+        'has_possible_dup' => $hasPossibleDup,
+        'possible_duplicates' => $possibleDuplicates,
+        'alerts' => $alerts,
+        'suggested_adm' => array_values($suggestedAdm),
+        'suggested_dis' => array_values($suggestedDis),
+        'n_adm' => $nAdm,
+        'n_alta' => $nAlta,
+        'n_def' => $nDef,
+        'n_evo' => $nEvo,
+        'n_ind' => $nInd,
+        'n_inf' => $nInf,
+        'total_docs' => count($docs),
+        'missing_doc_adm' => $missingDocAdm,
+        'missing_doc_alta' => $missingDocAlta,
+        'min_doc_date' => $minAll,
+        'max_doc_date' => $maxAll,
+        'min_adm_doc_date' => $minAdmDoc,
+        'max_alta_doc_date' => $maxAltaDoc,
+        'adm_diff_days' => $admDiff,
+        'dis_diff_days' => $disDiff,
+        'adm_role_diff_days' => $admRoleDiff,
+        'dis_role_diff_days' => $disRoleDiff,
+        'adm_alert' => $admAlert,
+        'dis_alert' => $disAlert,
+        'date_mismatch' => $dateMismatch,
+        'is_pending' => $isPending,
+        'is_complete' => $isComplete,
+        'flags' => $flags,
+        'priority' => $priority,
+    ];
+}
+
+/**
+ * Calcula los días entre el fin de un episodio y el inicio del siguiente.
+ * Un valor negativo indica solapamiento en días.
+ */
+function compute_episodes_gap_days(array $ctrlA, array $ctrlB): ?int
+{
+    $aStart = $ctrlA['adm_date'] ?? $ctrlA['dis_date'] ?? null;
+    $aEnd = $ctrlA['dis_date'] ?? $ctrlA['adm_date'] ?? null;
+    $bStart = $ctrlB['adm_date'] ?? $ctrlB['dis_date'] ?? null;
+    $bEnd = $ctrlB['dis_date'] ?? $ctrlB['adm_date'] ?? null;
+    if (!$aStart || !$aEnd || !$bStart || !$bEnd) {
+        return null;
+    }
+    $dA1 = DateTimeImmutable::createFromFormat('!Y-m-d', $aStart);
+    $dA2 = DateTimeImmutable::createFromFormat('!Y-m-d', $aEnd);
+    $dB1 = DateTimeImmutable::createFromFormat('!Y-m-d', $bStart);
+    $dB2 = DateTimeImmutable::createFromFormat('!Y-m-d', $bEnd);
+    if (!$dA1 || !$dA2 || !$dB1 || !$dB2) {
+        return null;
+    }
+    if ($dA2 < $dB1) {
+        return (int)$dA2->diff($dB1)->format('%r%a');
+    }
+    if ($dB2 < $dA1) {
+        return (int)$dB2->diff($dA1)->format('%r%a');
+    }
+    // Solapamiento inclusivo (ej. 24..29 vs 09..29 -> solapado 5d)
+    $ovStart = $dA1 > $dB1 ? $dA1 : $dB1;
+    $ovEnd = $dA2 < $dB2 ? $dA2 : $dB2;
+    return -1 * max(0, (int)$ovStart->diff($ovEnd)->days);
+}
+
+/**
+ * Evalúa la completitud visual de un episodio en 3 niveles (COMPLETO / PARCIAL / INCOMPLETO)
+ * con checklist de 5 hitos para mostrar en la línea de tiempo y mapa de ingresos.
+ */
+function compute_episode_completeness(array $ctrl, array $ep): array
+{
+    $hasAdm = !$ctrl['missing_adm'];
+    $hasDis = !$ctrl['missing_dis'] && !$ctrl['inverted'];
+    $hasFormal = !$ctrl['no_formal_alta'];
+    $hasDocAdm = !$ctrl['missing_doc_adm'];
+    $hasDocAlta = !$ctrl['missing_doc_alta'];
+    $coherent = !$ctrl['inverted'] && !$ctrl['date_mismatch'] && !$ctrl['has_possible_dup'];
+
+    $cohNote = 'Sin solapamientos ni discrepancias detectadas';
+    if (!$coherent) {
+        $reasons = [];
+        if ($ctrl['inverted']) $reasons[] = 'fechas invertidas';
+        if ($ctrl['has_possible_dup']) $reasons[] = 'posible duplicado/solapado';
+        if ($ctrl['has_fn_mismatch']) $reasons[] = 'fecha distinta en nombre de archivo';
+        if ($ctrl['adm_diff_days'] !== null && $ctrl['adm_diff_days'] > 2) $reasons[] = 'ingreso difiere del 1er doc.';
+        if ($ctrl['dis_diff_days'] !== null && $ctrl['dis_diff_days'] > 2) $reasons[] = 'alta difiere del últ. doc.';
+        if ($ctrl['rev_date_reason']) $reasons[] = 'estancia estimada en revisión';
+        $cohNote = $reasons ? implode(' · ', $reasons) : 'Requiere revisar coherencia';
+    }
+
+    $checks = [
+        [
+            'key' => 'adm',
+            'label' => 'Ingreso',
+            'state' => $hasAdm ? 'ok' : 'err',
+            'title' => $hasAdm ? ('Fecha de ingreso: ' . format_date_es($ctrl['adm_date'])) : 'Falta fecha de ingreso',
+        ],
+        [
+            'key' => 'doc_adm',
+            'label' => 'Doc. Adm.',
+            'state' => $hasDocAdm ? 'ok' : 'warn',
+            'title' => $hasDocAdm ? ($ctrl['n_adm'] . ' doc(s). de Admisión') : 'Sin documento con rol ADMISION',
+        ],
+        [
+            'key' => 'alta',
+            'label' => 'Alta formal',
+            'state' => ($hasDis && $hasFormal) ? 'ok' : 'err',
+            'title' => ($hasDis && $hasFormal)
+                ? ('Alta/egreso formal: ' . format_date_es($ctrl['dis_date']))
+                : ($ctrl['inverted'] ? 'Fecha de alta anterior al ingreso' : (!$hasDis ? 'Falta fecha de alta/egreso' : 'Sin nota formal de alta ni defunción')),
+        ],
+        [
+            'key' => 'doc_alta',
+            'label' => 'Doc. Alta/Def.',
+            'state' => $hasDocAlta ? 'ok' : ($hasFormal ? 'warn' : 'err'),
+            'title' => $hasDocAlta
+                ? (($ctrl['n_alta'] + $ctrl['n_def']) . ' doc(s). de Alta/Defunción')
+                : 'Sin documento con rol ALTA o DEFUNCION',
+        ],
+        [
+            'key' => 'coherence',
+            'label' => 'Sin solap./dif.',
+            'state' => $coherent ? 'ok' : 'warn',
+            'title' => $cohNote,
+        ],
+    ];
+
+    if (!$hasAdm || !$hasDis || !$hasFormal) {
+        $level = 'INCOMPLETO';
+        $label = 'Incompleto';
+        $badge = 'badge-red';
+        $barClass = 'is-incomplete';
+    } elseif (!$hasDocAdm || !$hasDocAlta || !$coherent) {
+        $level = 'PARCIAL';
+        $label = 'Parcial';
+        $badge = 'badge-amber';
+        $barClass = 'is-partial';
+    } else {
+        $level = 'COMPLETO';
+        $label = 'Completo';
+        $badge = 'badge-green';
+        $barClass = 'is-complete';
+    }
+
+    $okCount = 0;
+    foreach ($checks as $ch) {
+        if ($ch['state'] === 'ok') {
+            $okCount++;
+        }
+    }
+
+    return [
+        'level' => $level,
+        'label' => $label,
+        'badge_class' => $badge,
+        'bar_class' => $barClass,
+        'score' => $okCount,
+        'max_score' => count($checks),
+        'checks' => $checks,
+    ];
+}

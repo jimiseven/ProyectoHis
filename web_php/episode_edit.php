@@ -9,6 +9,12 @@ require_login();
 $pdo = get_db();
 $id = (int)($_GET['id'] ?? 0);
 
+$returnAllowed = ['control_fechas.php', 'review.php', 'patient_detail.php', 'index.php'];
+$returnTo = (string)($_GET['return'] ?? $_POST['return_to'] ?? '');
+if (!in_array($returnTo, $returnAllowed, true)) {
+    $returnTo = '';
+}
+
 $st = $pdo->prepare('SELECT e.*, p.canonical_name, p.sex FROM episodes e JOIN patients p ON p.id = e.patient_id WHERE e.id = ?');
 $st->execute([$id]);
 $ep = $st->fetch();
@@ -73,7 +79,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     PatientMatcher::recalculateReadmissionsForPatient($pdo, (int)$ep['patient_id']);
 
     set_flash('success', 'Episodio actualizado y reclasificado.');
-    header('Location: patient_detail.php?id=' . (int)$ep['patient_id']);
+    if ($returnTo === 'control_fechas.php') {
+        header('Location: control_fechas.php?ep=' . $id . '#ep-' . $id);
+    } elseif ($returnTo === 'review.php' || $returnTo === 'index.php') {
+        header('Location: ' . $returnTo);
+    } else {
+        header('Location: patient_detail.php?id=' . (int)$ep['patient_id']);
+    }
     exit;
 }
 
@@ -94,7 +106,10 @@ require __DIR__ . '/includes/header.php';
     <h1>Editar Episodio: <a href="patient_detail.php?id=<?= (int)$ep['patient_id'] ?>"><?= h($ep['canonical_name']) ?></a></h1>
     <div class="sub">Clave: <code><?= h($ep['episode_key']) ?></code></div>
   </div>
-  <a href="review.php" class="btn btn-secondary">← Ir a Revisión</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a href="control_fechas.php?ep=<?= (int)$ep['id'] ?>" class="btn btn-secondary">← Control Ingreso / Alta</a>
+    <a href="review.php" class="btn btn-secondary">← Ir a Revisión</a>
+  </div>
 </div>
 
 <?php if ($ep['needs_review'] && $ep['review_reasons']): ?>
@@ -104,6 +119,7 @@ require __DIR__ . '/includes/header.php';
 <div class="card">
   <form method="post">
     <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
     <div class="filters" style="margin-bottom:14px;">
       <div class="field">
         <label>Edad al ingreso</label>

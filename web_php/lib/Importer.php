@@ -327,4 +327,164 @@ class Importer
             throw $e;
         }
     }
+
+    /**
+     * Fusiona un episodio duplicado/dividido ($dropEpId) dentro de otro episodio del mismo paciente ($keepEpId).
+     * Conserva las fechas y estado formal del episodio destino, y mueve documentos/diagnósticos no duplicados.
+     */
+    public static function mergeEpisodes(PDO $pdo, int $keepEpId, int $dropEpId): array
+    {
+        if ($keepEpId <= 0 || $dropEpId <= 0 || $keepEpId === $dropEpId) {
+            throw new InvalidArgumentException('IDs de episodio inválidos para fusionar.');
+        }
+        $st = $pdo->prepare('SELECT * FROM episodes WHERE id IN (?, ?)');
+        $st->execute([$keepEpId, $dropEpId]);
+        $rows = [];
+        foreach ($st->fetchAll() as $r) {
+            $rows[(int)$r['id']] = $r;
+        }
+        if (!isset($rows[$keepEpId], $rows[$dropEpId])) {
+            throw new RuntimeException('Alguno de los episodios no existe.');
+        }
+        $keep = $rows[$keepEpId];
+        $drop = $rows[$dropEpId];
+        if ((int)$keep['patient_id'] !== (int)$drop['patient_id']) {
+            throw new RuntimeException('Solo se pueden fusionar episodios que pertenecen al mismo paciente.');
+        }
+        $patientId = (int)$keep['patient_id'];
+
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            // Combinar carpetas origen sin duplicados
+            $folderSet = [];
+            foreach ([$keep['folder_paths'] ?? '', $drop['folder_paths'] ?? ''] as $fpRaw) {
+                foreach (explode('|', (string)$fpRaw) as $part) {
+                    $pTrim = trim($part);
+                    if ($pTrim !== '' && !in_array($pTrim, $folderSet, true)) {
+                        $folderSet[] = $pTrim;
+                    }
+                }
+            }
+            $mergedFolders = implode(' | ', $folderSet);
+
+            // Mover documentos evitando duplicados por MD5 o ruta+nombre
+            $existMd5 = [];
+            $existPaths = [];
+            $kdSt = $pdo->prepare('SELECT file_md5, rel_path, filename FROM episode_documents WHERE episode_id = ?');
+            $kdSt->execute([$keepEpId]);
+            foreach ($kdSt->fetchAll() as $kd) {
+                if (!empty($kd['file_md5'])) $existMd5[(string)$kd['file_md5']] = true;
+                $existPaths[norm_lower((string)($kd['rel_path'] ?: $kd['filename']))] = true;
+            }
+            $docsMoved = 0;
+            $docsSkipped = 0;
+            $ddSt = $pdo->prepare('SELECT id, file_md5, rel_path, filename FROM episode_documents WHERE episode_id = ?');
+            $ddSt->execute([$dropEpId]);
+            $moveDoc = $pdo->prepare('UPDATE episode_documents SET episode_id = ? WHERE id = ?');
+            foreach ($ddSt->fetchAll() as $dd) {
+                $md5 = (string)($dd['file_md5'] ?? '');
+                $pKey = norm_lower((string)($dd['rel_path'] ?: $dd['filename']));
+                if (($md5 !== '' && isset($existMd5[$md5])) || ($pKey !== '' && isset($existPaths[$pKey]))) {
+                    $docsSkipped++;
+                    continue;
+                }
+                $moveDoc->execute([$keepEpId, $dd['id']]);
+                if ($md5 !== '') $existMd5[$md5] = true;
+                if ($pKey !== '') $existPaths[$pKey] = true;
+                $docsMoved++;
+            }
+
+            // Mover diagnósticos evitando duplicados exactos por fase + texto normalizado
+            $existDx = [];
+            $kxSt = $pdo->prepare('SELECT phase, raw_text FROM diagnoses WHERE episode_id = ?');
+            $kxSt->execute([$keepEpId]);
+            foreach ($kxSt->fetchAll() as $kx) {
+                $existDx[$kx['phase'] . '|' . norm_lower((string)$kx['raw_text'])] = true;
+            }
+            $dxMoved = 0;
+            $dxSt = $pdo->prepare('SELECT id, phase, raw_text FROM diagnoses WHERE episode_id = ?');
+            $dxSt->execute([$dropEpId]);
+            $moveDx = $pdo->prepare('UPDATE diagnoses SET episode_id = ? WHERE id = ?');
+            foreach ($dxSt->fetchAll() as $dx) {
+                $dxKey = $dx['phase'] . '|' . norm_lower((string)$dx['raw_text']);
+                if (isset($existDx[$dxKey])) {
+                    continue;
+                }
+                $moveDx->execute([$keepEpId, $dx['id']]);
+                $existDx[$dxKey] = true;
+                $dxMoved++;
+            }
+
+            // Actualizar episodio destino conservando sus fechas/estado formal
+            $newSkipped = (int)($keep['duplicate_files_skipped'] ?? 0) + (int)($drop['duplicate_files_skipped'] ?? 0) + $docsSkipped;
+            $pdo->prepare('UPDATE episodes SET folder_paths = ?, duplicate_files_skipped = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+                ->execute([$mergedFolders, $newSkipped, $keepEpId]);
+
+            // Eliminar episodio duplicado y sus registros sobrantes
+            $pdo->prepare('DELETE FROM episode_documents WHERE episode_id = ?')->execute([$dropEpId]);
+            $pdo->prepare('DELETE FROM diagnoses WHERE episode_id = ?')->execute([$dropEpId]);
+            $pdo->prepare('DELETE FROM episodes WHERE id = ?')->execute([$dropEpId]);
+
+            PatientMatcher::recalculateReadmissionsForPatient($pdo, $patientId);
+
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->commit();
+            }
+            return [
+                'patient_id' => $patientId,
+                'keep_id' => $keepEpId,
+                'drop_id' => $dropEpId,
+                'docs_moved' => $docsMoved,
+                'docs_skipped' => $docsSkipped,
+                'dx_moved' => $dxMoved,
+            ];
+        } catch (Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Elimina un episodio duplicado o borrador erróneo y recalcula la secuencia de reingresos del paciente.
+     */
+    public static function deleteEpisode(PDO $pdo, int $epId): array
+    {
+        $st = $pdo->prepare('SELECT id, patient_id FROM episodes WHERE id = ?');
+        $st->execute([$epId]);
+        $row = $st->fetch();
+        if (!$row) {
+            throw new RuntimeException('Episodio no encontrado.');
+        }
+        $patientId = (int)$row['patient_id'];
+
+        $ownTx = !$pdo->inTransaction();
+        if ($ownTx) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $pdo->prepare('DELETE FROM episode_documents WHERE episode_id = ?')->execute([$epId]);
+            $pdo->prepare('DELETE FROM diagnoses WHERE episode_id = ?')->execute([$epId]);
+            $pdo->prepare('DELETE FROM episodes WHERE id = ?')->execute([$epId]);
+            PatientMatcher::recalculateReadmissionsForPatient($pdo, $patientId);
+
+            $remStmt = $pdo->prepare('SELECT COUNT(*) FROM episodes WHERE patient_id = ?');
+            $remStmt->execute([$patientId]);
+            $remaining = (int)$remStmt->fetchColumn();
+
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->commit();
+            }
+            return ['patient_id' => $patientId, 'remaining_episodes' => $remaining];
+        } catch (Throwable $e) {
+            if ($ownTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
 }

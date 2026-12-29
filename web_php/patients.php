@@ -127,7 +127,8 @@ $sql = "
     SELECT p.id AS p_id, p.canonical_name, p.document_id, p.sex, p.birth_year_est,
            e.id AS ep_id, e.year, e.month, e.admission_date, e.discharge_date, e.los_days,
            e.stay_status, e.is_cardiac_surgery, e.is_postoperative, e.age_at_admission, e.origin_service,
-           e.has_formal_alta, e.has_vasoactives, e.vasoactives_list, e.has_antibiotics, e.antibiotics_list,
+           e.has_formal_alta, e.needs_review, e.review_reasons, e.folder_paths, e.episode_sequence,
+           e.has_vasoactives, e.vasoactives_list, e.has_antibiotics, e.antibiotics_list,
            e.has_sedoanalgesia, e.sedoanalgesia_list, e.has_mechanical_vent, e.ventilation_mode, e.therapies_summary,
            e.primary_diagnosis, e.categories_cache, e.keywords_cache, e.clinical_excerpt
     FROM patients p
@@ -137,6 +138,11 @@ $sql = "
 ";
 $st = $pdo->prepare($sql);
 $st->execute($sqlParams);
+
+$allEpDocs = [];
+foreach ($pdo->query('SELECT id, episode_id, filename, rel_path, doc_role, doc_date FROM episode_documents ORDER BY doc_date ASC, id ASC') as $dRow) {
+    $allEpDocs[(int)$dRow['episode_id']][] = $dRow;
+}
 
 $allEpDx = [];
 if ($q !== '') {
@@ -178,6 +184,7 @@ while ($r = $st->fetch()) {
             'abx_items' => [],
             'sedo_items' => [],
             'vent_modes' => [],
+            'ep_rows' => [],
         ];
     }
 
@@ -190,6 +197,18 @@ while ($r = $st->fetch()) {
 
     $g = &$grouped[$pid];
     $g['total_episodes']++;
+    $g['ep_rows'][] = [
+        'id' => (int)$r['ep_id'],
+        'admission_date' => $r['admission_date'],
+        'discharge_date' => $r['discharge_date'],
+        'los_days' => $r['los_days'],
+        'stay_status' => $r['stay_status'],
+        'has_formal_alta' => $r['has_formal_alta'],
+        'needs_review' => $r['needs_review'],
+        'review_reasons' => $r['review_reasons'],
+        'folder_paths' => $r['folder_paths'],
+        'episode_sequence' => $r['episode_sequence'],
+    ];
 
     if ($r['age_at_admission'] !== null) {
         $g['age'] = (int)$r['age_at_admission'];
@@ -609,6 +628,7 @@ $patAdvOpen = ($onlyRepeats || $sortMode !== 'episodes_desc' || $hasExtraEpFilte
       <div class="sub">Resumen por paciente único en el periodo y filtros seleccionados.</div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="btn btn-secondary btn-sm" href="mapa_ingresos.php<?= $onlyRepeats ? '?view=repeats_all' : '' ?>">Mapa Visual (Ingresos)</a>
       <a class="btn btn-success btn-sm" href="<?= h($xlsxUrl) ?>">Exportar Excel (.xlsx)</a>
     </div>
   </div>
@@ -650,6 +670,17 @@ $patAdvOpen = ($onlyRepeats || $sortMode !== 'episodes_desc' || $hasExtraEpFilte
                   <span class="badge badge-purple"><?= (int)$p['total_episodes'] ?> ingresos</span>
                 <?php else: ?>
                   <?= (int)$p['total_episodes'] ?>
+                <?php endif; ?>
+                <?php if (!empty($p['ep_rows'])): ?>
+                  <a class="tl-dots" href="patient_detail.php?id=<?= (int)$p['id'] ?>#mapa-ingresos" title="Ver línea de tiempo y completitud de ingresos">
+                    <?php foreach ($p['ep_rows'] as $epMini):
+                        $mCtrl = analyze_episode_date_control($epMini, $allEpDocs[(int)$epMini['id']] ?? [], $p['ep_rows'], $allEpDocs);
+                        $mComp = compute_episode_completeness($mCtrl, $epMini);
+                        $mTip = '#' . (int)$epMini['id'] . ' ' . $mComp['label'] . ' (' . format_date_es($mCtrl['adm_date']) . ' → ' . format_date_es($mCtrl['dis_date']) . ')';
+                    ?>
+                      <span class="tl-dot <?= h($mComp['bar_class']) ?>" title="<?= h($mTip) ?>"></span>
+                    <?php endforeach; ?>
+                  </a>
                 <?php endif; ?>
               </td>
               <td><?= h($p['last_admission'] ?: ($p['last_admission_ym'] ?: '—')) ?></td>

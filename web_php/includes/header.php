@@ -7,11 +7,18 @@ $cfg = get_app_config();
 $user = current_user();
 $curPage = basename($_SERVER['PHP_SELF']);
 $reviewCount = 0;
+$datePendingCount = 0;
 if ($user) {
     try {
-        $reviewCount = (int)get_db()->query('SELECT COUNT(*) FROM episodes WHERE needs_review = 1')->fetchColumn();
+        $hdrDb = get_db();
+        $reviewCount = (int)$hdrDb->query('SELECT COUNT(*) FROM episodes WHERE needs_review = 1')->fetchColumn();
+        $datePendingSql = db_driver() === 'sqlite'
+            ? "SELECT COUNT(*) FROM episodes WHERE has_formal_alta = 0 OR admission_date IS NULL OR admission_date = '' OR discharge_date IS NULL OR discharge_date = ''"
+            : "SELECT COUNT(*) FROM episodes WHERE has_formal_alta = 0 OR admission_date IS NULL OR discharge_date IS NULL";
+        $datePendingCount = (int)$hdrDb->query($datePendingSql)->fetchColumn();
     } catch (Throwable $e) {
         $reviewCount = 0;
+        $datePendingCount = 0;
     }
 }
 $initialDark = (($_COOKIE['uci_theme'] ?? '') === 'dark');
@@ -51,6 +58,9 @@ $cssVer = @filemtime(__DIR__ . '/../assets/app.css') ?: '20261210';
     <a href="index.php" class="<?= $curPage === 'index.php' ? 'active' : '' ?>">Dashboard</a>
     <a href="patients.php" class="<?= in_array($curPage, ['patients.php', 'patient_detail.php'], true) ? 'active' : '' ?>">Pacientes &amp; Reingresos</a>
     <a href="import.php" class="<?= $curPage === 'import.php' ? 'active' : '' ?>">Subir / Importar</a>
+    <a href="control_fechas.php" class="<?= in_array($curPage, ['control_fechas.php', 'mapa_ingresos.php'], true) ? 'active' : '' ?>">
+      Ingreso / Alta<?php if ($datePendingCount > 0): ?><span class="nav-pill nav-pill-amber"><?= $datePendingCount ?></span><?php endif; ?>
+    </a>
     <a href="review.php" class="<?= in_array($curPage, ['review.php', 'episode_edit.php'], true) ? 'active' : '' ?>">
       Revisión<?php if ($reviewCount > 0): ?><span class="nav-pill"><?= $reviewCount ?></span><?php endif; ?>
     </a>

@@ -74,24 +74,30 @@ function get_db(): PDO
         return $pdo;
     }
 
-    $dsn = sprintf(
-        'mysql:host=%s;port=%s;dbname=%s;charset=%s',
-        $cfg['host'] ?? 'localhost',
-        $cfg['port'] ?? '3306',
-        $cfg['dbname'] ?? '',
-        $cfg['charset'] ?? 'utf8mb4'
-    );
-    try {
-        $pdo = new PDO($dsn, $cfg['username'] ?? '', $cfg['password'] ?? '', [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES => false,
-        ]);
-        ensure_mysql_schema($pdo);
-    } catch (PDOException $e) {
-        throw new RuntimeException('No se pudo conectar a MySQL (' . $e->getCode() . '). Verifica config/config.php, privilegios del usuario en cPanel y que la base exista.');
+    $host = (string)($cfg['host'] ?? 'localhost');
+    $port = (string)($cfg['port'] ?? '3306');
+    $dbname = (string)($cfg['dbname'] ?? '');
+    $charset = (string)($cfg['charset'] ?? 'utf8mb4');
+    $hostsToTry = [$host];
+    if (PHP_OS_FAMILY !== 'Windows' && $host !== 'localhost' && $host !== '127.0.0.1') {
+        $hostsToTry[] = 'localhost';
     }
-    return $pdo;
+    $lastEx = null;
+    foreach ($hostsToTry as $tryHost) {
+        $dsn = sprintf('mysql:host=%s;port=%s;dbname=%s;charset=%s', $tryHost, $port, $dbname, $charset);
+        try {
+            $pdo = new PDO($dsn, $cfg['username'] ?? '', $cfg['password'] ?? '', [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES => false,
+            ]);
+            ensure_mysql_schema($pdo);
+            return $pdo;
+        } catch (PDOException $e) {
+            $lastEx = $e;
+        }
+    }
+    throw new RuntimeException('No se pudo conectar a MySQL (' . ($lastEx ? $lastEx->getCode() : '0') . '). Verifica config/config.php, privilegios del usuario en cPanel y que la base exista.');
 }
 
 function db_driver(): string

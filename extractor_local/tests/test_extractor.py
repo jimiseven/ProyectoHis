@@ -14,15 +14,18 @@ from clinical_parser import (
     ParsedDocument,
     classify_role,
     clean_and_validate_patient_name,
+    consolidate_episode_therapies,
     extract_date_str,
     extract_diagnoses,
+    extract_doc_therapies,
     extract_ident_fields,
+    extract_split_diagnoses,
     infer_sex,
     parse_document,
     resolve_doc_date,
     summarize_episode,
 )
-from episode_merger import _should_merge_consecutive, ParsedFolderBundle, names_match_score
+from episode_merger import _should_merge_consecutive, _split_bundle_on_internal_gap, ParsedFolderBundle, names_match_score
 from inventory import PatientMonthFolder, RawFileEntry
 from readers import read_document_bytes
 from run_extract import run_extraction
@@ -214,6 +217,124 @@ IV.- DIAGNOSTICOS:
         e_death = RawFileEntry("2023/05/DEF/nota.docx", "nota de guardia.docx", ".docx", len(b_death), "h3", b_death, "EVOLUCIONES")
         pd_death = parse_document(e_death, 2023, 5)
         self.assertTrue(pd_death.declared_death)
+
+    def test_v2_alta_timeline_split_dx_and_indicaciones_therapies(self) -> None:
+        nota_alta_txt = (
+            "NOTA DE ALTA DE UCI 04.01.26\n"
+            "DIAGNOSTICOS DE INGRESO:\n"
+            "1. PO INMEDIATO DE REEMPLAZO DE VALVULA AORTICA\n"
+            "2. SHOCK CARDIOGENICO\n"
+            "DIAGNOSTICOS DE EGRESO UTI:\n"
+            "1. INSUFICIENCIA RESPIRATORIA AGUDA RESUELTA\n"
+            "2. FIBRILACION AURICULAR PAROXISTICA\n"
+        )
+        adm_split, dis_split = extract_split_diagnoses(nota_alta_txt)
+        self.assertTrue(any("VALVULA AORTICA" in d for d in adm_split))
+        self.assertTrue(any("FIBRILACION AURICULAR" in d for d in dis_split))
+        self.assertFalse(any("FIBRILACION AURICULAR" in d for d in adm_split))
+
+        neg_txt = (
+            "EVOLUCION 03.01.26\n"
+            "Hemodinamicamente estable, sin requerimiento de vasoactivos.\n"
+            "Sin ventilacion mecanica, respirando aire ambiente.\n"
+            "Sin requerimiento de sedoanalgesia.\n"
+        )
+        neg_th = extract_doc_therapies(neg_txt)
+        self.assertEqual(neg_th["vasoactives"], [])
+        self.assertEqual(neg_th["sedoanalgesia"], [])
+        self.assertNotEqual(neg_th["vent_tier"], 4)
+
+        pos_txt = (
+            "INDICACIONES MEDICAS UTI 01.01.26\n"
+            "1. Ventilacion mecanica invasiva modo ACV\n"
+            "2. Noradrenalina 8 mg en 100 ml SF EV BIC\n"
+            "3. Meropenem 1 g EV c/8h + Vancomicina 1 g EV c/12h\n"
+            "4. Fentanilo + Midazolam en infusion continua\n"
+        )
+        pos_th = extract_doc_therapies(pos_txt)
+        self.assertIn("Noradrenalina", pos_th["vasoactives"])
+        self.assertIn("Meropenem", pos_th["antibiotics"])
+        self.assertIn("Vancomicina", pos_th["antibiotics"])
+        self.assertIn("Fentanilo", pos_th["sedoanalgesia"])
+        self.assertIn("Midazolam", pos_th["sedoanalgesia"])
+        self.assertEqual(pos_th["vent_tier"], 4)
+        self.assertEqual(pos_th["vent_label"], "VMI (Ventilación Mecánica Invasiva)")
+
+        rules = load_taxonomy()
+        e_adm = RawFileEntry("2025/12/CRUZ/adm.docx", "28.12.25.docx", ".docx", 10, "a1", b"", "EVOLUCIONES")
+        e_alt = RawFileEntry("2025/12/CRUZ/alta.docx", "NOTA DE ALTA 04.01.26.docx", ".docx", 10, "a2", b"", "EVOLUCIONES")
+        d_adm = ParsedDocument(e_adm, "ADMISION", date(2025, 12, 28), "NOTA DE ADMISION 28.12.25\nPaciente JUAN PEREZ TEST\nDIAGNOSTICO: SHOCK CARDIOGENICO", "JUAN PEREZ TEST", 62, "M", "Quirofano", None, None, True, ["SHOCK CARDIOGENICO"], False, False, False)
+        d_alt = ParsedDocument(e_alt, "ALTA", date(2026, 1, 4), "NOTA DE ALTA UCI 04.01.26\nPaciente JUAN PEREZ TEST\nDIAGNOSTICO DE EGRESO: NEUMONIA ASOCIADA A VENTILADOR", "JUAN PEREZ TEST", 62, "M", None, None, None, False, ["NEUMONIA ASOCIADA A VENTILADOR"], True, False, True)
+        ep = summarize_episode(
+            "2025/12/CRUZ",
+            ["2025/12/CRUZ"],
+            "JUAN PEREZ TEST",
+            [d_adm, d_alt],
+            ["01.01.26 INDICACIONES.docx"],
+            rules,
+            2025,
+            12,
+            0,
+            parsed_indications=[{
+                "filename": "01.01.26 INDICACIONES.docx",
+                "rel_path": "2025/12/CRUZ/01.01.26 INDICACIONES.docx",
+                "doc_date": date(2026, 1, 1),
+                "md5": "ind1",
+                "text": pos_txt,
+            }],
+        )
+        self.assertEqual(ep["year"], 2026)
+        self.assertEqual(ep["month"], 1)
+        self.assertEqual(ep["admission_year"], 2025)
+        self.assertEqual(ep["admission_month"], 12)
+        self.assertEqual(ep["discharge_year"], 2026)
+        self.assertEqual(ep["discharge_month"], 1)
+        self.assertTrue(ep["has_formal_alta"])
+        self.assertTrue(ep["has_vasoactives"])
+        self.assertTrue(ep["has_antibiotics"])
+        self.assertTrue(ep["has_sedoanalgesia"])
+        self.assertTrue(ep["has_mechanical_vent"])
+        self.assertEqual(ep["indications_count"], 1)
+        self.assertEqual(ep["ventilation_mode"], "VMI (Ventilación Mecánica Invasiva)")
+
+    def test_v2_preop_carryover_space_collapsed_name_and_typo_split_guard(self) -> None:
+        # Space-collapsed Spanish surname match: HECTOR POZOCADIMA vs HECTOR POZO CADIMA
+        sc, lvl = names_match_score("HECTOR POZOCADIMA", "HECTOR POZO CADIMA")
+        self.assertEqual(lvl, "EXACT_PHONETIC")
+        self.assertGreaterEqual(sc, 0.99)
+
+        # Single-folder month typo (e.g., 20-01-23 inside FEBRERO next to 20.02.23 + 21.02.23 ALTA) must NOT split unclosed orphan
+        f_feb = PatientMonthFolder(2023, 2, "EVOLUCIONES", "2023/02/CARMELO", "CARMELO ANTELO", "CARMELO ANTELO", True)
+        d_typo = ParsedDocument(RawFileEntry("2023/02/CARMELO/adm1.docx", "ADMISION 20-01-2023.docx", ".docx", 10, "m1", b"", "EVOLUCIONES"), "ADMISION", date(2023, 1, 20), "NOTA DE ADMISION", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, False)
+        d_real = ParsedDocument(RawFileEntry("2023/02/CARMELO/adm2.docx", "20.02.2023.docx", ".docx", 10, "m2", b"", "EVOLUCIONES"), "ADMISION", date(2023, 2, 20), "NOTA DE ADMISION", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, False)
+        d_alta = ParsedDocument(RawFileEntry("2023/02/CARMELO/alta.docx", "21.02.23 ALTA.docx", ".docx", 10, "m3", b"", "EVOLUCIONES"), "ALTA", date(2023, 2, 21), "NOTA DE ALTA", "CARMELO ANTELO", 55, "M", None, None, None, False, ["SEPSIS"], False, False, True)
+        bundle = ParsedFolderBundle(f_feb, [d_typo, d_real, d_alta], date(2023, 1, 20), date(2023, 2, 21), True, True, {"m1", "m2", "m3"})
+        self.assertEqual(len(_split_bundle_on_internal_gap(bundle)), 1)
+
+        # Pre-op/draft carryover from month M (no close) sharing filename or <=14d to month M+1 ICU admission+alta
+        f_nov = PatientMonthFolder(2026, 11, "EVOLUCIONES", "2026/11/PUMA", "FRANCISCA PUMA JUCHASARA", "FRANCISCA PUMA JUCHASARA", False)
+        f_dec = PatientMonthFolder(2026, 12, "EVOLUCIONES", "2026/12/PUMA", "FRANCISCA PUMA JUCHASARA", "FRANCISCA PUMA JUCHASARA", True)
+        d_nov = ParsedDocument(RawFileEntry("2026/11/PUMA/NOTA DE ADMISION A UCI 01.12.26.docx", "NOTA DE ADMISIÓN A UCI 01.12.26.docx", ".docx", 10, "p1", b"", "EVOLUCIONES"), "ADMISION", date(2026, 11, 20), "NOTA DE ADMISION 20/11/26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, False)
+        d_dec_adm = ParsedDocument(RawFileEntry("2026/12/PUMA/NOTA DE ADMISION A UCI 01.12.26.docx", "NOTA DE ADMISIÓN A UCI 01.12.26.docx", ".docx", 10, "p2", b"", "EVOLUCIONES"), "ADMISION", date(2026, 12, 1), "NOTA DE ADMISION 01/12/26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, False)
+        d_dec_alta = ParsedDocument(RawFileEntry("2026/12/PUMA/NOTA DE ALTA UCI 03.12.26.docx", "NOTA DE ALTA UCI 03.12.26.docx", ".docx", 10, "p3", b"", "EVOLUCIONES"), "ALTA", date(2026, 12, 3), "NOTA DE ALTA 03.12.26", "FRANCISCA PUMA JUCHASARA", 42, "F", None, None, None, True, ["ESTENOSIS MITRAL"], False, False, True)
+        b_nov = ParsedFolderBundle(f_nov, [d_nov], date(2026, 11, 20), date(2026, 11, 20), True, False, {"p1"})
+        b_dec = ParsedFolderBundle(f_dec, [d_dec_adm, d_dec_alta], date(2026, 12, 1), date(2026, 12, 3), True, True, {"p2", "p3"})
+        self.assertTrue(_should_merge_consecutive(b_nov, b_dec))
+
+        ep_merged = summarize_episode("2026/12/PUMA", ["2026/11/PUMA", "2026/12/PUMA"], "FRANCISCA PUMA JUCHASARA", [d_nov, d_dec_adm, d_dec_alta], [], load_taxonomy(), 2026, 12, 0, in_altas_subdir=True)
+        self.assertEqual(ep_merged["admission_date"], "2026-12-01")
+        self.assertEqual(ep_merged["discharge_date"], "2026-12-03")
+        self.assertEqual(ep_merged["stay_status"], "ALTA_UCI")
+
+        # Admission note ending with explicit "Alta por UCI." (e.g. ZHANG DAOZHONG short stay)
+        import io, zipfile
+        buf_z = io.BytesIO()
+        with zipfile.ZipFile(buf_z, "w") as zf:
+            zf.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
+            zf.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>NOTA DE ADMISION UCI 30.01.25</w:t></w:r></w:p><w:p><w:r><w:t>VIII.- PLAN</w:t></w:r></w:p><w:p><w:r><w:t>Alta por UCI.</w:t></w:r></w:p></w:body></w:document>')
+        e_z = RawFileEntry("2025/01/ZHANG/adm.docx", "NOTA DE ADMISION UCI 30.01.25.docx", ".docx", len(buf_z.getvalue()), "hz1", buf_z.getvalue(), "EVOLUCIONES")
+        pd_z = parse_document(e_z, 2025, 1)
+        self.assertTrue(pd_z.declared_alta)
 
 
 if __name__ == "__main__":

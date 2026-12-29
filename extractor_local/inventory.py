@@ -56,6 +56,7 @@ class PatientMonthFolder:
     patient_name_clean: str
     in_altas_subdir: bool
     files: list[RawFileEntry] = field(default_factory=list)
+    indication_files: list[RawFileEntry] = field(default_factory=list)
     duplicate_files_skipped: int = 0
     indicaciones_dates: list[str] = field(default_factory=list)
 
@@ -126,7 +127,7 @@ def _extract_patient_folder(parts: list[str]) -> tuple[str, bool]:
     filtered: list[str] = []
     for seg in candidates:
         up = norm_upper(seg)
-        if re.fullmatch(r"(\d+[\.\s\-_]*)?(ALTA|ALTAS|DEFUNCION|DEFUNCIONES)", up):
+        if re.fullmatch(r"(\d+[\.\s\-_]*)?(ALTA|ALTAS|ALTA\s+SOLICITADA|ALTAS\s+SOLICITADAS|DEFUNCION|DEFUNCIONES|TRASLADOS?)", up):
             continue
         filtered.append(seg)
     if filtered:
@@ -149,11 +150,18 @@ def _iter_source_files(source_path: str) -> Iterable[tuple[str, bytes]]:
         root_name = os.path.basename(root_abs)
         for cur_root, _, files in os.walk(root_abs):
             for fname in files:
+                if fname.startswith("~$") or fname.startswith("."):
+                    continue
                 full = os.path.join(cur_root, fname)
                 rel = os.path.relpath(full, root_abs).replace("\\", "/")
-                # Prepend root_name so year folder like "2024" is preserved
-                with open(full, "rb") as handle:
-                    yield f"{root_name}/{rel}", handle.read()
+                full_rel = f"{root_name}/{rel}"
+                if is_ignored_path(full_rel):
+                    continue
+                try:
+                    with open(full, "rb") as handle:
+                        yield full_rel, handle.read()
+                except PermissionError:
+                    continue
     else:
         raise FileNotFoundError(f"Ruta no encontrada o formato no soportado: {source_path}")
 
@@ -208,7 +216,43 @@ def scan_source(source_path: str) -> tuple[list[PatientMonthFolder], dict[str, i
                         rescue_ind = True
                 except Exception:
                     rescue_ind = False
+
+            key = (year, month, patient_clean)
+            if key not in evo_groups:
+                folder_label = "/".join(
+                    str(x) for x in (year or "SIN_ANIO", f"{month:02d}" if month else "00", patient_raw)
+                )
+                evo_groups[key] = PatientMonthFolder(
+                    year=year,
+                    month=month,
+                    area="EVOLUCIONES" if rescue_ind else area,
+                    folder_label=folder_label,
+                    patient_folder_raw=patient_raw,
+                    patient_name_clean=patient_clean,
+                    in_altas_subdir=in_altas,
+                )
+            group = evo_groups[key]
+            md5 = hashlib.md5(data).hexdigest()
+
             if not rescue_ind:
+                if any(existing.md5 == md5 for existing in group.indication_files) or any(
+                    existing.md5 == md5 for existing in group.files
+                ):
+                    group.duplicate_files_skipped += 1
+                    stats["md5_duplicates_within_folder"] += 1
+                    continue
+                stats["indicaciones_therapy_kept"] = stats.get("indicaciones_therapy_kept", 0) + 1
+                group.indication_files.append(
+                    RawFileEntry(
+                        rel_path=rel_path,
+                        filename=fname,
+                        ext=os.path.splitext(fname)[1].lower(),
+                        size=len(data),
+                        md5=md5,
+                        data=data,
+                        area=area,
+                    )
+                )
                 continue
             stats["indicaciones_clinical_rescued"] = stats.get("indicaciones_clinical_rescued", 0) + 1
 

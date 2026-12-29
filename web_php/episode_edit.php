@@ -9,6 +9,12 @@ require_login();
 $pdo = get_db();
 $id = (int)($_GET['id'] ?? 0);
 
+$returnAllowed = ['control_fechas.php', 'review.php', 'patient_detail.php', 'index.php'];
+$returnTo = (string)($_GET['return'] ?? $_POST['return_to'] ?? '');
+if (!in_array($returnTo, $returnAllowed, true)) {
+    $returnTo = '';
+}
+
 $st = $pdo->prepare('SELECT e.*, p.canonical_name, p.sex FROM episodes e JOIN patients p ON p.id = e.patient_id WHERE e.id = ?');
 $st->execute([$id]);
 $ep = $st->fetch();
@@ -31,17 +37,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $disDx = array_values(array_filter(array_map('trim', preg_split('/\R/', (string)($_POST['discharge_dx'] ?? '')) ?: [])));
     $primaryDx = clip_str((string)($_POST['primary_diagnosis'] ?? ''), 500) ?? clip_str($disDx[0] ?? ($admDx[0] ?? null), 500);
 
+    $newStatus = normalize_stay_status($_POST['stay_status'] ?? $ep['stay_status']);
+    $admY = $admDate ? (int)substr($admDate, 0, 4) : ($ep['admission_year'] ?? $ep['year']);
+    $admM = $admDate ? (int)substr($admDate, 5, 2) : ($ep['admission_month'] ?? $ep['month']);
+    $disY = $disDate ? (int)substr($disDate, 0, 4) : null;
+    $disM = $disDate ? (int)substr($disDate, 5, 2) : null;
+    $axisY = $disY ?? $admY;
+    $axisM = $disM ?? $admM;
+    $hasFormal = in_array($newStatus, ['ALTA_UCI', 'ALTA_SOLICITADA', 'DEFUNCION', 'TRASLADO'], true) ? 1 : 0;
+
     $upd = $pdo->prepare(
-        'UPDATE episodes SET year=?, month=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, is_postoperative=?, origin_service=?, primary_diagnosis=?, needs_review=?, review_reasons=? WHERE id=?'
+        'UPDATE episodes SET year=?, month=?, admission_year=?, admission_month=?, discharge_year=?, discharge_month=?, age_at_admission=?, admission_date=?, discharge_date=?, los_days=?, stay_status=?, has_formal_alta=?, is_postoperative=?, origin_service=?, primary_diagnosis=?, needs_review=?, review_reasons=? WHERE id=?'
     );
     $upd->execute([
-        $admDate ? (int)substr($admDate, 0, 4) : $ep['year'],
-        $admDate ? (int)substr($admDate, 5, 2) : $ep['month'],
+        $axisY,
+        $axisM,
+        $admY,
+        $admM,
+        $disY,
+        $disM,
         $_POST['age_at_admission'] !== '' ? (int)$_POST['age_at_admission'] : null,
         $admDate,
         $disDate,
         $los,
-        normalize_stay_status($_POST['stay_status'] ?? $ep['stay_status']),
+        $newStatus,
+        $hasFormal,
         !empty($_POST['is_postoperative']) ? 1 : 0,
         clip_str((string)($_POST['origin_service'] ?? ''), 120),
         $primaryDx,
@@ -59,7 +79,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     PatientMatcher::recalculateReadmissionsForPatient($pdo, (int)$ep['patient_id']);
 
     set_flash('success', 'Episodio actualizado y reclasificado.');
-    header('Location: patient_detail.php?id=' . (int)$ep['patient_id']);
+    if ($returnTo === 'control_fechas.php') {
+        header('Location: control_fechas.php?ep=' . $id . '#ep-' . $id);
+    } elseif ($returnTo === 'review.php' || $returnTo === 'index.php') {
+        header('Location: ' . $returnTo);
+    } else {
+        header('Location: patient_detail.php?id=' . (int)$ep['patient_id']);
+    }
     exit;
 }
 
@@ -80,7 +106,10 @@ require __DIR__ . '/includes/header.php';
     <h1>Editar Episodio: <a href="patient_detail.php?id=<?= (int)$ep['patient_id'] ?>"><?= h($ep['canonical_name']) ?></a></h1>
     <div class="sub">Clave: <code><?= h($ep['episode_key']) ?></code></div>
   </div>
-  <a href="review.php" class="btn btn-secondary">← Ir a Revisión</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a href="control_fechas.php?ep=<?= (int)$ep['id'] ?>" class="btn btn-secondary">← Control Ingreso / Alta</a>
+    <a href="review.php" class="btn btn-secondary">← Ir a Revisión</a>
+  </div>
 </div>
 
 <?php if ($ep['needs_review'] && $ep['review_reasons']): ?>
@@ -90,6 +119,7 @@ require __DIR__ . '/includes/header.php';
 <div class="card">
   <form method="post">
     <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
     <div class="filters" style="margin-bottom:14px;">
       <div class="field">
         <label>Edad al ingreso</label>

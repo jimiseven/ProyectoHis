@@ -28,6 +28,8 @@ function build_dashboard_filters(array $query): array
     $losMax = (isset($query['los_max']) && trim((string)$query['los_max']) !== '' && is_numeric($query['los_max']))
         ? (string)max(0, (int)$query['los_max']) : '';
     $originService = trim((string)($query['origin_service'] ?? ''));
+    $therapy = trim((string)($query['therapy'] ?? ''));
+    $hasAlta = trim((string)($query['has_alta'] ?? ''));
 
     $where = ['1=1'];
     $params = [];
@@ -104,6 +106,8 @@ function build_dashboard_filters(array $query): array
             'los_min' => $losMin,
             'los_max' => $losMax,
             'origin_service' => $originService,
+            'therapy' => $therapy,
+            'has_alta' => $hasAlta,
         ],
         'kw_info' => $kwInfo,
         'whereSql' => implode(' AND ', $where),
@@ -126,6 +130,11 @@ function episode_matches_kw(array $ep, array $epDxTexts, array $kwInfo): bool
     $clinicalBlob = ($ep['primary_diagnosis'] ?? '') . ' '
         . ($ep['keywords_cache'] ?? '') . ' '
         . ($ep['categories_cache'] ?? '') . ' '
+        . ($ep['vasoactives_list'] ?? '') . ' '
+        . ($ep['antibiotics_list'] ?? '') . ' '
+        . ($ep['sedoanalgesia_list'] ?? '') . ' '
+        . ($ep['ventilation_mode'] ?? '') . ' '
+        . ($ep['therapies_summary'] ?? '') . ' '
         . implode(' ', $epDxTexts) . ' '
         . mb_substr((string)($ep['clinical_excerpt'] ?? ''), 0, 4000, 'UTF-8');
     return clinical_text_matches_kw($clinicalBlob, $kwInfo);
@@ -138,7 +147,7 @@ function fetch_filtered_episodes(PDO $pdo, string $whereSql, array $params, arra
         FROM episodes e
         JOIN patients p ON p.id = e.patient_id
         WHERE $whereSql
-        ORDER BY COALESCE(e.admission_date, '1900-01-01') DESC, e.id DESC
+        ORDER BY COALESCE(e.discharge_date, e.admission_date, '1900-01-01') DESC, e.id DESC
     ";
     $st = $pdo->prepare($sql);
     $st->execute($params);
@@ -260,6 +269,18 @@ function compute_diagnosis_stats(
         'main_types' => [],
         'distributivo_subs' => [],
     ];
+    $therapyStats = [
+        'formal_alta' => [],
+        'pending_alta' => [],
+        'vaso_pids' => [],
+        'vaso_drugs' => [],
+        'abx_pids' => [],
+        'abx_drugs' => [],
+        'sedo_pids' => [],
+        'sedo_drugs' => [],
+        'vent_pids' => [],
+        'vent_modes' => [],
+    ];
     $nosocomialPatients = [];
 
     $perEpDx = [];
@@ -271,7 +292,7 @@ function compute_diagnosis_stats(
                 SELECT episode_id, phase, raw_text
                 FROM diagnoses
                 WHERE episode_id IN ($placeholders)
-                ORDER BY episode_id ASC, CASE WHEN phase = 'ADMISSION' THEN 0 ELSE 1 END, id ASC
+                ORDER BY episode_id ASC, CASE WHEN phase = 'DISCHARGE' THEN 0 ELSE 1 END, id ASC
             ");
             $dxSt->execute($chunk);
             while ($dr = $dxSt->fetch()) {
@@ -298,26 +319,61 @@ function compute_diagnosis_stats(
         $admItems = $perEpDx[$epId]['ADMISSION'] ?? [];
         $disItems = $perEpDx[$epId]['DISCHARGE'] ?? [];
 
+        // Estadísticas V2: Control de Altas y Soporte/Indicaciones
+        if (!empty($ep['has_formal_alta'])) {
+            $therapyStats['formal_alta'][$patId] = true;
+        } else {
+            $therapyStats['pending_alta'][$patId] = true;
+        }
+        if (!empty($ep['has_vasoactives'])) {
+            $therapyStats['vaso_pids'][$patId] = true;
+            foreach (explode(',', (string)($ep['vasoactives_list'] ?? '')) as $drg) {
+                $drg = trim($drg);
+                if ($drg !== '') $therapyStats['vaso_drugs'][$drg][$patId] = true;
+            }
+        }
+        if (!empty($ep['has_antibiotics'])) {
+            $therapyStats['abx_pids'][$patId] = true;
+            foreach (explode(',', (string)($ep['antibiotics_list'] ?? '')) as $drg) {
+                $drg = trim($drg);
+                if ($drg !== '') $therapyStats['abx_drugs'][$drg][$patId] = true;
+            }
+        }
+        if (!empty($ep['has_sedoanalgesia'])) {
+            $therapyStats['sedo_pids'][$patId] = true;
+            foreach (explode(',', (string)($ep['sedoanalgesia_list'] ?? '')) as $drg) {
+                $drg = trim($drg);
+                if ($drg !== '') $therapyStats['sedo_drugs'][$drg][$patId] = true;
+            }
+        }
+        if (!empty($ep['has_mechanical_vent'])) {
+            $therapyStats['vent_pids'][$patId] = true;
+        }
+        $vMode = trim((string)($ep['ventilation_mode'] ?? ''));
+        if ($vMode !== '') {
+            $therapyStats['vent_modes'][$vMode][$patId] = true;
+        }
+
         // Respaldo con primary_diagnosis si no hubo filas estructuradas
         if (!$admItems && !$disItems) {
             $fb = normalize_dx_stat_label($ep['primary_diagnosis'] ?? null);
             if ($fb !== null) {
-                $admItems[] = ['label' => $fb, 'raw' => (string)$ep['primary_diagnosis']];
+                $disItems[] = ['label' => $fb, 'raw' => (string)$ep['primary_diagnosis']];
             }
         }
 
-        // Observación 3a: si la admisión fue pre-op y en egreso/readmisión aparece cirugía cardíaca o PO, promoverla
-        $allItems = array_merge($admItems, $disItems);
-        $admHasSurgery = false;
-        foreach ($admItems as $it) {
+        // V2: Priorizar diagnósticos de Nota de Alta/Defunción (DISCHARGE), respaldando con Admisión si no hay Alta o para procedimientos quirúrgicos mayores
+        $allItems = array_merge($disItems, $admItems);
+        $disHasSurgery = false;
+        foreach ($disItems as $it) {
             if (dx_priority_rank($it['label']) <= 10) {
-                $admHasSurgery = true;
+                $disHasSurgery = true;
                 break;
             }
         }
         $promoted = [];
-        if (!$admHasSurgery) {
-            foreach ($disItems as $it) {
+        if (!$disHasSurgery) {
+            foreach ($admItems as $it) {
                 if (dx_priority_rank($it['label']) <= 10) {
                     $promoted[] = $it;
                 }
@@ -333,9 +389,9 @@ function compute_diagnosis_stats(
             }
         }
 
-        // Tomar los 3 primeros diagnósticos de admisión (promoviendo cirugía post-op si aplica) + complicaciones nosocomiales
-        $baseAdm = $admItems ? array_slice($admItems, 0, 3) : array_slice($disItems, 0, 3);
-        $candidatePool = array_merge($promoted, $baseAdm, $nosocomialItems);
+        // Tomar los 3 primeros diagnósticos de la Nota de Alta (respaldo Admisión) + procedimientos promovidos + complicaciones nosocomiales
+        $basePrimary = $disItems ? array_slice($disItems, 0, 3) : array_slice($admItems, 0, 3);
+        $candidatePool = array_merge($promoted, $basePrimary, $nosocomialItems);
         if (!$candidatePool) {
             // Último intento sobre todas las filas válidas antes de marcar sin diagnóstico
             $candidatePool = array_slice($allItems, 0, 3);
@@ -681,6 +737,14 @@ function compute_diagnosis_stats(
         'patient_names' => $patientNameMap,
         'category_patients' => array_map(static fn(array $pMap): array => array_keys($pMap), $categoryPatients),
         'nosocomial_stats' => array_map('count', $nosocomialPatients),
+        'therapy_stats' => [
+            'formal_alta' => ['count' => count($therapyStats['formal_alta']), 'pids' => array_keys($therapyStats['formal_alta'])],
+            'pending_alta' => ['count' => count($therapyStats['pending_alta']), 'pids' => array_keys($therapyStats['pending_alta'])],
+            'vasoactives' => ['count' => count($therapyStats['vaso_pids']), 'pids' => array_keys($therapyStats['vaso_pids']), 'by_drug' => $finalizeStatMap($therapyStats['vaso_drugs'])],
+            'antibiotics' => ['count' => count($therapyStats['abx_pids']), 'pids' => array_keys($therapyStats['abx_pids']), 'by_drug' => $finalizeStatMap($therapyStats['abx_drugs'])],
+            'sedoanalgesia' => ['count' => count($therapyStats['sedo_pids']), 'pids' => array_keys($therapyStats['sedo_pids']), 'by_drug' => $finalizeStatMap($therapyStats['sedo_drugs'])],
+            'ventilation' => ['count' => count($therapyStats['vent_pids']), 'pids' => array_keys($therapyStats['vent_pids']), 'by_mode' => $finalizeStatMap($therapyStats['vent_modes'])],
+        ],
     ];
 }
 
@@ -812,6 +876,16 @@ function describe_active_filters(array $f, array $rawGet = [], string $baseFile 
     if (!empty($f['origin_service'])) {
         $parts[] = 'Procedencia: ' . $f['origin_service'];
         $chips[] = ['label' => 'Procedencia: ' . $f['origin_service'], 'url' => $makeRemoveUrl(['origin_service'])];
+    }
+    if (!empty($f['has_alta'])) {
+        $haLbl = $f['has_alta'] === 'formal' ? 'Con Nota Alta formal' : 'Sin Nota Alta formal';
+        $parts[] = 'Control Alta: ' . $haLbl;
+        $chips[] = ['label' => $haLbl, 'url' => $makeRemoveUrl(['has_alta'])];
+    }
+    $thOpt = therapy_filter_options();
+    if (!empty($f['therapy']) && isset($thOpt[$f['therapy']])) {
+        $parts[] = 'Soporte: ' . $thOpt[$f['therapy']];
+        $chips[] = ['label' => 'Soporte: ' . $thOpt[$f['therapy']], 'url' => $makeRemoveUrl(['therapy'])];
     }
     if (!empty($f['repeats'])) {
         $parts[] = 'Solo Repetidos (≥ 2 ingresos)';

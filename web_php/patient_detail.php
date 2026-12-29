@@ -41,6 +41,22 @@ $episodes = $epStmt->fetchAll();
 $dxStmt = $pdo->prepare('SELECT * FROM diagnoses WHERE episode_id = ? ORDER BY phase ASC, id ASC');
 $docStmt = $pdo->prepare('SELECT * FROM episode_documents WHERE episode_id = ? ORDER BY doc_date ASC, id ASC');
 
+$docsByEpId = [];
+$timelineEpisodes = [];
+foreach ($episodes as $epItem) {
+    $epItemId = (int)$epItem['id'];
+    $docStmt->execute([$epItemId]);
+    $docsByEpId[$epItemId] = $docStmt->fetchAll();
+}
+foreach ($episodes as $epItem) {
+    $epItemId = (int)$epItem['id'];
+    $tCtrl = analyze_episode_date_control($epItem, $docsByEpId[$epItemId] ?? [], $episodes, $docsByEpId);
+    $tComp = compute_episode_completeness($tCtrl, $epItem);
+    $epItem['_ctrl'] = $tCtrl;
+    $epItem['_comp'] = $tComp;
+    $timelineEpisodes[] = $epItem;
+}
+
 $pageTitle = 'Ficha de Paciente - ' . $patient['canonical_name'];
 require __DIR__ . '/includes/header.php';
 ?>
@@ -84,13 +100,26 @@ require __DIR__ . '/includes/header.php';
   </form>
 </div>
 
+<?php if ($timelineEpisodes): ?>
+<div class="card" id="mapa-ingresos">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+    <h2 style="margin:0;font-size:1.15rem;">Línea de Tiempo y Completitud de Ingresos (<?= count($timelineEpisodes) ?>)</h2>
+    <a class="btn btn-secondary btn-sm" href="mapa_ingresos.php?view=all_patients&q=<?= h(urlencode('#' . $id)) ?>">Ver en Mapa Visual</a>
+  </div>
+  <?php
+  $timelineCurrentEpId = 0;
+  $timelineCompact = false;
+  require __DIR__ . '/includes/patient_timeline.php';
+  ?>
+</div>
+<?php endif; ?>
+
 <h2>Historial Cronológico de Internaciones (<?= count($episodes) ?>)</h2>
 <?php foreach ($episodes as $ep):
     [$stLabel, $stCls] = stay_status_badge($ep['stay_status']);
     $dxStmt->execute([$ep['id']]);
     $dxs = $dxStmt->fetchAll();
-    $docStmt->execute([$ep['id']]);
-    $docs = $docStmt->fetchAll();
+    $docs = $docsByEpId[(int)$ep['id']] ?? [];
 ?>
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
@@ -123,22 +152,37 @@ require __DIR__ . '/includes/header.php';
 
   <div class="grid-2">
     <div>
-      <h4>Diagnósticos de Ingreso</h4>
-      <ul>
-        <?php $hasAdm = false; foreach ($dxs as $d): if ($d['phase'] !== 'ADMISSION') continue; $hasAdm = true; ?>
-          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
-        <?php endforeach; if (!$hasAdm): ?><li class="sub">Sin diagnósticos de ingreso registrados</li><?php endif; ?>
-      </ul>
-    </div>
-    <div>
-      <h4>Diagnósticos de Egreso / Defunción</h4>
+      <h4>Diagnósticos de Egreso / Nota de Alta</h4>
       <ul>
         <?php $hasDis = false; foreach ($dxs as $d): if ($d['phase'] !== 'DISCHARGE') continue; $hasDis = true; ?>
           <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
         <?php endforeach; if (!$hasDis): ?><li class="sub">Sin diagnósticos de egreso registrados</li><?php endif; ?>
       </ul>
     </div>
+    <div>
+      <h4>Diagnósticos de Ingreso (Admisión)</h4>
+      <ul>
+        <?php $hasAdm = false; foreach ($dxs as $d): if ($d['phase'] !== 'ADMISSION') continue; $hasAdm = true; ?>
+          <li><?= h($d['raw_text']) ?> <?php if ($d['matched_categories']): ?><span class="badge badge-gray"><?= h($d['matched_categories']) ?></span><?php endif; ?></li>
+        <?php endforeach; if (!$hasAdm): ?><li class="sub">Sin diagnósticos de ingreso registrados</li><?php endif; ?>
+      </ul>
+    </div>
   </div>
+
+  <?php if (!empty($ep['has_vasoactives']) || !empty($ep['has_antibiotics']) || !empty($ep['has_sedoanalgesia']) || !empty($ep['ventilation_mode']) || !empty($ep['indications_count'])): ?>
+  <div class="filter-box" style="margin-top:10px;">
+    <div class="filter-box-title">Terapias e Indicaciones Registradas (<?= (int)($ep['indications_count'] ?? 0) ?> hojas de indicaciones)</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;font-size:0.86rem;">
+      <div><strong>Soporte Ventilatorio:</strong> <?= h($ep['ventilation_mode'] ?: 'No registrado') ?></div>
+      <div><strong>Vasoactivos:</strong> <?= h($ep['vasoactives_list'] ?: 'Ninguno') ?></div>
+      <div><strong>Antibióticos:</strong> <?= h($ep['antibiotics_list'] ?: 'Ninguno') ?></div>
+      <div><strong>Sedoanalgesia:</strong> <?= h($ep['sedoanalgesia_list'] ?: 'Ninguno') ?></div>
+    </div>
+    <?php if (!empty($ep['therapies_summary'])): ?>
+      <div class="sub" style="margin-top:6px;font-size:0.8rem;"><?= h($ep['therapies_summary']) ?></div>
+    <?php endif; ?>
+  </div>
+  <?php endif; ?>
 
   <?php if ($docs): ?>
     <details style="margin-top:10px;">

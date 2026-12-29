@@ -24,6 +24,8 @@ $ageMax = $f['age_max'];
 $losMin = $f['los_min'];
 $losMax = $f['los_max'];
 $originService = $f['origin_service'];
+$therapy = $f['therapy'];
+$hasAlta = $f['has_alta'];
 $kwInfo = $built['kw_info'];
 $whereSql = $built['whereSql'];
 $params = $built['params'];
@@ -36,7 +38,7 @@ $filterChips = $filterMeta['chips'];
 // Exportar Excel (.xlsx) o CSV si se solicita (respetando todos los filtros y sinónimos)
 $exportMode = $_GET['export'] ?? '';
 if ($exportMode === 'xlsx' || $exportMode === 'csv') {
-    $headers = ['Año','Mes','Paciente','CI/HCL','Sexo','Edad','Ingreso','Egreso','Estancia (días)','Estado','Reingreso','Secuencia','Días desde alta previa','Cirugía Cardíaca','Postoperatorio','Diagnóstico Principal','Categorías','Palabras Clave'];
+    $headers = ['Año','Mes','Paciente','CI/HCL','Sexo','Edad','Ingreso','Egreso','Estancia (días)','Estado','Nota Alta Formal','Reingreso','Secuencia','Días desde alta previa','Cirugía Cardíaca','Postoperatorio','Diagnóstico Principal','Categorías','Palabras Clave','Soporte Ventilatorio','Vasoactivos','Antibióticos','Sedoanalgesia','Hojas Indicaciones'];
     $exportRows = [];
     foreach ($episodes as $r) {
         $calcLos = compute_episode_los_days($r['admission_date'] ?? null, $r['discharge_date'] ?? null, $r['los_days'] ?? null);
@@ -51,6 +53,7 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
             $r['discharge_date'] ?: '',
             $calcLos !== null ? $calcLos : '',
             $r['stay_status'],
+            !empty($r['has_formal_alta']) ? 'SI' : 'NO',
             $r['is_readmission'] ? 'SI' : 'NO',
             (int)$r['episode_sequence'],
             $r['days_since_prev_discharge'] !== null ? (int)$r['days_since_prev_discharge'] : '',
@@ -59,6 +62,11 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
             $r['primary_diagnosis'] ?: '',
             $r['categories_cache'] ?: '',
             $r['keywords_cache'] ?: '',
+            $r['ventilation_mode'] ?: '',
+            $r['vasoactives_list'] ?: '',
+            $r['antibiotics_list'] ?: '',
+            $r['sedoanalgesia_list'] ?: '',
+            (int)($r['indications_count'] ?? 0),
         ];
     }
     if ($exportMode === 'xlsx') {
@@ -68,7 +76,7 @@ if ($exportMode === 'xlsx' || $exportMode === 'csv') {
             'episodios_uci' . $fileTag . '.xlsx',
             $headers,
             $exportRows,
-            [8, 7, 34, 14, 9, 8, 13, 13, 15, 16, 11, 10, 18, 16, 14, 46, 34, 34],
+            [8, 7, 34, 14, 9, 8, 13, 13, 15, 16, 14, 11, 10, 18, 16, 14, 46, 30, 30, 28, 28, 34, 28, 14],
             $banner
         );
     }
@@ -174,6 +182,7 @@ $readmissions = 0;
 $deaths = 0;
 $cardiacCount = 0;
 $postopCount = 0;
+$pendingAltaCount = 0;
 $losList = [];
 $ages = [];
 $monthlyCounts = [];
@@ -186,6 +195,7 @@ foreach ($episodes as $ep) {
     if ($ep['stay_status'] === 'DEFUNCION') $deaths++;
     if ($ep['is_cardiac_surgery']) $cardiacCount++;
     if ($ep['is_postoperative']) $postopCount++;
+    if (empty($ep['has_formal_alta']) || $ep['stay_status'] === 'SIN_NOTA_ALTA') $pendingAltaCount++;
     $epLos = compute_episode_los_days($ep['admission_date'] ?? null, $ep['discharge_date'] ?? null, $ep['los_days'] ?? null);
     if ($epLos !== null) $losList[] = $epLos;
     if ($ep['age_at_admission'] !== null) $ages[] = (int)$ep['age_at_admission'];
@@ -286,20 +296,27 @@ $pageTitle = 'Dashboard Estadístico - UCI';
 $wideContainer = true;
 require __DIR__ . '/includes/header.php';
 ?>
-<div class="page-head" style="margin-bottom:12px;">
-  <div>
-    <h1>Dashboard Estadístico UCI</h1>
-    <div class="sub">Resumen longitudinal de ingresos, estancia, mortalidad, diagnósticos y pacientes repetidos.</div>
+<div class="page-head" style="margin-bottom:12px;flex-wrap:wrap;gap:12px;">
+  <div style="flex:1;min-width:320px;">
+    <h1>Dashboard Estadístico UCI <span class="badge badge-blue" style="vertical-align:middle;">v2 · Control por Notas de Alta</span></h1>
+    <div class="sub">Contabilización mensual y diagnósticos priorizados según Nota de Alta / Defunción (respaldo Admisión) + Indicaciones y Soporte Vital.</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-    <a class="btn btn-success" href="?<?= h(http_build_query(array_merge($_GET, ['export' => 'xlsx']))) ?>">Exportar Excel (.xlsx)</a>
-    <a class="btn" href="import.php">+ Subir Pacientes / Lote</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;justify-content:flex-end;">
+    <?php
+      $ctrlNavQ = [];
+      if ($year !== '') $ctrlNavQ['year'] = $year;
+      if ($month !== '' && $monthTo === '') $ctrlNavQ['month'] = $month;
+      $ctrlNavUrl = 'control_fechas.php' . ($ctrlNavQ ? '?' . http_build_query($ctrlNavQ) : '');
+    ?>
+    <a class="btn btn-secondary btn-sm" style="white-space:nowrap;" href="<?= h($ctrlNavUrl) ?>">Control Altas<?= $pendingAltaCount > 0 ? ' (' . $pendingAltaCount . ')' : '' ?></a>
+    <a class="btn btn-success btn-sm" style="white-space:nowrap;" href="?<?= h(http_build_query(array_merge($_GET, ['export' => 'xlsx']))) ?>">Exportar Excel (.xlsx)</a>
+    <a class="btn btn-sm" style="white-space:nowrap;" href="import.php">+ Subir Pacientes / Lote</a>
   </div>
 </div>
 
 <?php
 $periodMode = ($monthTo !== '') ? 'range' : (($month !== '') ? 'single' : 'all');
-$advOpen = ($status !== '' || $category !== '' || $sex !== '' || $ageMin !== '' || $ageMax !== '' || $losMin !== '' || $losMax !== '' || $originService !== '');
+$advOpen = ($status !== '' || $category !== '' || $sex !== '' || $ageMin !== '' || $ageMax !== '' || $losMin !== '' || $losMax !== '' || $originService !== '' || $therapy !== '' || $hasAlta !== '');
 ?>
 <div class="card filter-strip-card" id="dashFilterCard">
   <div class="filter-strip-bar">
@@ -424,6 +441,23 @@ $advOpen = ($status !== '' || $category !== '' || $sex !== '' || $ageMin !== '' 
               <option value="">Todas</option>
               <?php foreach (origin_service_options() as $origOpt): ?>
                 <option value="<?= h($origOpt) ?>" <?= $originService === $origOpt ? 'selected' : '' ?>><?= h($origOpt) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+          <div class="field" style="min-width:170px;">
+            <label>Control Nota de Alta</label>
+            <select name="has_alta">
+              <option value="">Todos</option>
+              <option value="formal" <?= $hasAlta === 'formal' ? 'selected' : '' ?>>Solo con Alta/Def. formal</option>
+              <option value="pending" <?= $hasAlta === 'pending' ? 'selected' : '' ?>>Sin Nota de Alta formal</option>
+            </select>
+          </div>
+          <div class="field" style="min-width:210px;">
+            <label>Soporte / Terapias (Indicaciones)</label>
+            <select name="therapy">
+              <option value="">Todos</option>
+              <?php foreach (therapy_filter_options() as $thK => $thLbl): ?>
+                <option value="<?= h($thK) ?>" <?= $therapy === $thK ? 'selected' : '' ?>><?= h($thLbl) ?></option>
               <?php endforeach; ?>
             </select>
           </div>
@@ -657,6 +691,52 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
       </div>
     </details>
 
+    <?php if ($totalEpisodes > 0 && !empty($dxStats['therapy_stats'])): $thS = $dxStats['therapy_stats']; ?>
+    <details class="collapsible-section" id="secTerapiasAltas" <?= ($therapy !== '' || $hasAlta !== '') ? 'open' : '' ?>>
+      <summary>
+        <span>Control de Notas de Alta y Soporte Vital / Indicaciones (<?= (int)$thS['formal_alta']['count'] ?> con alta formal · <?= $pendingAltaCount ?> sin nota alta · <?= (int)$thS['vasoactives']['count'] ?> vasoactivos · <?= (int)$thS['antibiotics']['count'] ?> antibióticos · <?= (int)$thS['ventilation']['count'] ?> VM)</span>
+        <span class="summary-hint">clic para expandir / minimizar</span>
+      </summary>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:4px 0 10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <span class="sub" style="margin:0;font-size:0.82rem;">Revisa y edita manualmente la fecha exacta de <strong>ingreso</strong> y <strong>alta</strong> de los pacientes pendientes o con discrepancias documentales.</span>
+        <a class="btn btn-sm" href="<?= h($ctrlNavUrl) ?>">Abrir Control Ingreso / Alta →</a>
+      </div>
+      <div class="grid-2" style="gap:10px;margin-top:6px;">
+        <div>
+          <strong>Vasoactivos (<?= (int)$thS['vasoactives']['count'] ?> pac.)</strong>
+          <?php if ($thS['vasoactives']['pids']): ?> <a href="<?= h($subStatLink($thS['vasoactives']['pids'])) ?>" class="sub">(ver todos)</a><?php endif; ?>
+          <ul style="margin:4px 0;">
+            <?php foreach (array_slice($thS['vasoactives']['by_drug'], 0, 5, true) as $dName => $dIt): ?>
+              <li><?= h($dName) ?>: <strong><?= (int)$dIt['count'] ?></strong> <a href="<?= h($subStatLink($dIt['pids'])) ?>" class="sub">(ver)</a></li>
+            <?php endforeach; ?>
+          </ul>
+          <strong>Sedoanalgesia (<?= (int)$thS['sedoanalgesia']['count'] ?> pac.)</strong>
+          <?php if ($thS['sedoanalgesia']['pids']): ?> <a href="<?= h($subStatLink($thS['sedoanalgesia']['pids'])) ?>" class="sub">(ver todos)</a><?php endif; ?>
+          <ul style="margin:4px 0;">
+            <?php foreach (array_slice($thS['sedoanalgesia']['by_drug'], 0, 5, true) as $dName => $dIt): ?>
+              <li><?= h($dName) ?>: <strong><?= (int)$dIt['count'] ?></strong> <a href="<?= h($subStatLink($dIt['pids'])) ?>" class="sub">(ver)</a></li>
+            <?php endforeach; ?>
+          </ul>
+        </div>
+        <div>
+          <strong>Antibióticos (<?= (int)$thS['antibiotics']['count'] ?> pac.)</strong>
+          <?php if ($thS['antibiotics']['pids']): ?> <a href="<?= h($subStatLink($thS['antibiotics']['pids'])) ?>" class="sub">(ver todos)</a><?php endif; ?>
+          <ul style="margin:4px 0;">
+            <?php foreach (array_slice($thS['antibiotics']['by_drug'], 0, 6, true) as $dName => $dIt): ?>
+              <li><?= h($dName) ?>: <strong><?= (int)$dIt['count'] ?></strong> <a href="<?= h($subStatLink($dIt['pids'])) ?>" class="sub">(ver)</a></li>
+            <?php endforeach; ?>
+          </ul>
+          <strong>Soporte Ventilatorio / O₂</strong>
+          <ul style="margin:4px 0;">
+            <?php foreach ($thS['ventilation']['by_mode'] as $vName => $vIt): ?>
+              <li><?= h($vName) ?>: <strong><?= (int)$vIt['count'] ?></strong> <a href="<?= h($subStatLink($vIt['pids'])) ?>" class="sub">(ver)</a></li>
+            <?php endforeach; ?>
+          </ul>
+        </div>
+      </div>
+    </details>
+    <?php endif; ?>
+
     <?php if ($totalEpisodes > 0): ?>
     <details class="collapsible-section" id="secChartMonthly" open>
       <summary>
@@ -766,7 +846,7 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
           <tr>
             <th class="col-num" style="width:48px;">#</th>
             <th style="width:168px;">Paciente</th>
-            <th style="width:92px;">Fechas / Días</th>
+            <th style="width:108px;">Ingreso / Alta</th>
             <th>Diagnóstico Principal</th>
             <th style="width:52px;">Ficha</th>
           </tr>
@@ -784,17 +864,26 @@ $hasSubStats = ($showShockCard || $showValveCard || $showPlastiaCard || $showCab
                   <span class="badge <?= h($stCls) ?>"><?= h($stLabel) ?></span>
                   <?php if ($ep['is_readmission']): ?><span class="badge badge-purple">Reing. #<?= (int)$ep['episode_sequence'] ?></span><?php endif; ?>
                   <?php if ($ep['is_cardiac_surgery']): ?><span class="badge badge-red">Card.</span><?php endif; ?>
+                  <?php if (!empty($ep['has_vasoactives'])): ?><span class="badge badge-amber">Vaso.</span><?php endif; ?>
+                  <?php if (!empty($ep['has_mechanical_vent'])): ?><span class="badge badge-blue">VM</span><?php endif; ?>
                   <?php if ($ep['needs_review']): ?><span class="badge badge-amber">Rev.</span><?php endif; ?>
                 </div>
               </td>
               <td>
-                <div style="white-space:nowrap;font-size:0.78rem;"><?= h($ep['admission_date'] ?: '—') ?></div>
-                <div class="sub" style="white-space:nowrap;font-size:0.73rem;"><?= h($ep['discharge_date'] ?: '—') ?></div>
+                <?php
+                  $admMissing = empty($ep['admission_date']);
+                  $disMissing = empty($ep['discharge_date']);
+                  $epNoAlta = empty($ep['has_formal_alta']) || $ep['stay_status'] === 'SIN_NOTA_ALTA';
+                ?>
+                <div class="cf-dash-date<?= $admMissing ? ' is-missing' : '' ?>"><span class="cf-inline-lbl">Ing:</span><?= $admMissing ? 'FALTA' : h(format_date_es($ep['admission_date'])) ?></div>
+                <div class="cf-dash-date<?= $disMissing ? ' is-missing' : ($epNoAlta ? ' is-pending' : '') ?>"><span class="cf-inline-lbl">Alta:</span><?= $disMissing ? 'FALTA' : h(format_date_es($ep['discharge_date'])) ?></div>
+                <?php if ($epNoAlta): ?><div class="cf-dash-date is-pending" style="font-size:0.7rem;">Sin nota alta</div><?php endif; ?>
                 <?php if ($epLos !== null): ?><div class="sub" style="font-size:0.73rem;"><strong><?= $epLos ?>d</strong></div><?php endif; ?>
               </td>
               <td>
                 <div style="font-size:0.79rem;line-height:1.3;"><?= h($ep['primary_diagnosis'] ?: 'Sin diagnóstico') ?></div>
                 <?php if (!empty($ep['categories_cache'])): ?><div class="sub" style="font-size:0.72rem;margin-top:2px;"><?= h($ep['categories_cache']) ?></div><?php endif; ?>
+                <?php if (!empty($ep['therapies_summary'])): ?><div class="sub" style="font-size:0.7rem;margin-top:2px;"><?= h(mb_substr((string)$ep['therapies_summary'], 0, 95, 'UTF-8')) ?></div><?php endif; ?>
               </td>
               <td><a class="btn btn-secondary btn-sm" style="padding:4px 7px;font-size:0.75rem;" href="episode_edit.php?id=<?= (int)$ep['id'] ?>">Ver</a></td>
             </tr>

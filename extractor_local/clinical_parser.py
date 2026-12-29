@@ -382,6 +382,223 @@ def extract_diagnoses(text: str) -> list[str]:
     return unique
 
 
+def extract_split_diagnoses(text: str) -> tuple[list[str], list[str]]:
+    """When a document (typically NOTA DE ALTA) explicitly separates Ingreso vs Egreso DX blocks, split them."""
+    adm_dx: list[str] = []
+    dis_dx: list[str] = []
+    mode: Optional[str] = None
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        up = norm_upper(ln)
+        if DIAG_HEADER_RE.match(ln):
+            if re.search(r"\b(EGRESO|ALTA|DEFUNCION|FINALES)\b", up):
+                mode = "DIS"
+            elif re.search(r"\b(INGRESO|ADMISION)\b", up):
+                mode = "ADM"
+            else:
+                mode = None
+            continue
+        if mode is not None:
+            if DIAG_STOP_RE.match(ln) or re.match(r"^(DIAS\s+DE\s+INTERNACION|SERVICIO\s+QUE\s+REALIZARA)", up):
+                mode = None
+                continue
+            if len(ln) > 500 and not re.match(r"^(\d+[\.\)\-]|[•●\-*])", ln):
+                mode = None
+                continue
+            if re.match(r"^(?:PACIENTE\s+(?:CON|QUE|DE)|SE\s+DECLARA|SE\s+REALIZA|ACTUALMENTE|AL\s+MOMENTO)\b", up) and len(ln) > 100:
+                mode = None
+                continue
+            cleaned = re.sub(r"^(?:\d+[\.\)\-\s]+|[•●\-*]+\s*)", "", ln).strip()
+            cleaned = re.sub(r"\s+", " ", cleaned)
+            if len(cleaned) >= 3:
+                target = dis_dx if mode == "DIS" else adm_dx
+                if norm_upper(cleaned) not in {norm_upper(x) for x in target} and len(target) < 20:
+                    target.append(cleaned)
+    return adm_dx, dis_dx
+
+
+_NEG_THERAPY_RE = re.compile(
+    r"\b(?:"
+    r"sin\s+(?:requerimiento\s+de\s+|necesidad\s+de\s+|apoyo\s+de\s+|soporte\s+de\s+|uso\s+de\s+)?|"
+    r"no\s+(?:requiere|requirio|recibe|recibio|usa|utiliza|presenta|precisa)\s+|"
+    r"niega\s+|libre\s+de\s+|destete\s+de\s+|se\s+(?:suspende|retira|descontinua)\s+"
+    r")(?:[a-z]+\s+){0,2}"
+    r"(?:vasoactivos?|vasopresores?|aminas|noradrenalina|norepinefrina|adrenalina|epinefrina|dobutamina|dopamina|"
+    r"vasopresina|milrinona|nitroglicerina|nitroprusiato|fenilefrina|levosimendan|"
+    r"antibioticos?|sedoanalgesia|sedacion|ventilacion\s+mecanica(?:\s+invasiva|\s+no\s+invasiva)?|vmi|vmni|cpap|bipap|iot|tot)\b",
+    re.IGNORECASE,
+)
+
+_VASOACTIVES_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("Noradrenalina", re.compile(r"\b(?:noradrenalina|norepinefrina)\b")),
+    ("Adrenalina", re.compile(r"\b(?:adrenalina|epinefrina)\b")),
+    ("Dobutamina", re.compile(r"\bdobutamina\b")),
+    ("Dopamina", re.compile(r"\bdopamina\b")),
+    ("Vasopresina", re.compile(r"\bvasopresina\b")),
+    ("Milrinona", re.compile(r"\bmilrinona\b")),
+    ("Nitroglicerina", re.compile(r"\bnitroglicerina\b")),
+    ("Nitroprusiato", re.compile(r"\bnitroprusiato\b")),
+    ("Fenilefrina", re.compile(r"\bfenilefrina\b")),
+    ("Levosimendán", re.compile(r"\blevosimendan\b")),
+]
+
+_ANTIBIOTICS_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("Meropenem", re.compile(r"\bmeropenem\b")),
+    ("Vancomicina", re.compile(r"\bvancomicina\b")),
+    ("Piperacilina/Tazobactam", re.compile(r"\b(?:piperacilina|piperalizina|piperacina)(?:\s*[/+\-y]?\s*tazobactam)?\b")),
+    ("Ceftriaxona", re.compile(r"\bceftriaxona\b")),
+    ("Cefazolina", re.compile(r"\bcefazolina\b")),
+    ("Cefepime", re.compile(r"\bcefepim[ea]?\b")),
+    ("Ceftazidima", re.compile(r"\bceftazidima\b")),
+    ("Cefotaxima", re.compile(r"\bcefotaxima\b")),
+    ("Amikacina", re.compile(r"\bamikacina\b")),
+    ("Gentamicina", re.compile(r"\bgentamicina\b")),
+    ("Imipenem", re.compile(r"\bimipenem\b")),
+    ("Ertapenem", re.compile(r"\bertapenem\b")),
+    ("Linezolid", re.compile(r"\blinezolid\b")),
+    ("Colistina", re.compile(r"\bcolistin[a]?\b")),
+    ("Tigeciclina", re.compile(r"\btigeciclina\b")),
+    ("Amoxicilina/Sulbactam", re.compile(r"\bamoxicilina(?:\s*[+\-/–—]*\s*(?:sulbactam|acido\s+clavulanico))?\b")),
+    ("Ampicilina/Sulbactam", re.compile(r"\b(?:ampicilina\s*[+\-/–—]*\s*sulbactam|sultamicilina)\b")),
+    ("Metronidazol", re.compile(r"\b(?:metronidazol|metronac)\b")),
+    ("Clindamicina", re.compile(r"\bclindamicina\b")),
+    ("Ciprofloxacina", re.compile(r"\bciprofloxacina\b")),
+    ("Levofloxacina", re.compile(r"\blevofloxacina\b")),
+    ("Azitromicina", re.compile(r"\bazitromicina\b")),
+    ("TMP/SMX", re.compile(r"\b(?:cotrimoxazol|trimetoprim|bactrim)\b")),
+    ("Fluconazol", re.compile(r"\bfluconazol\b")),
+    ("Anfotericina B", re.compile(r"\banfotericina\b")),
+    ("Caspofungina", re.compile(r"\bcaspofungina\b")),
+    ("Aciclovir", re.compile(r"\baciclovir\b")),
+]
+
+_SEDO_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("Fentanilo", re.compile(r"\b(?:fentanyl|fentanilo|fentanil)\b")),
+    ("Midazolam", re.compile(r"\b(?:midazolam|midazolan)\b")),
+    ("Propofol", re.compile(r"\bpropofol\b")),
+    ("Dexmedetomidina", re.compile(r"\b(?:dexmedetomidina|precedex)\b")),
+    ("Morfina", re.compile(r"\bmorfina\b")),
+    ("Remifentanilo", re.compile(r"\bremifentanil[oa]?\b")),
+    ("Ketamina", re.compile(r"\bketamina\b")),
+    ("Tramadol", re.compile(r"\btramadol\b")),
+    ("Rocuronio", re.compile(r"\b(?:rocuronio|esmeron)\b")),
+    ("Atracurio", re.compile(r"\batracurio\b")),
+    ("Vecuronio", re.compile(r"\bvecuronio\b")),
+    ("Haloperidol", re.compile(r"\bhaloperidol\b")),
+]
+
+
+def extract_doc_therapies(text: str) -> dict[str, Any]:
+    """Extract vasoactives, antibiotics, sedoanalgesia, and respiratory support tier from clinical text."""
+    low = norm_lower(text)
+    clean_low = _NEG_THERAPY_RE.sub(" ", low)
+
+    vaso = [lbl for lbl, rx in _VASOACTIVES_RULES if rx.search(clean_low)]
+    abx = [lbl for lbl, rx in _ANTIBIOTICS_RULES if rx.search(clean_low)]
+    sedo = [lbl for lbl, rx in _SEDO_RULES if rx.search(clean_low)]
+
+    # Respiratory support tier (highest level wins)
+    vent_tier = 0
+    vent_label = "Aire Ambiente / Sin soporte"
+    if re.search(
+        r"\b(ventilacion\s+mecanica(?:\s+invasiva)?|vmi\b|modo\s+(?:vcv|pcv|psv|simv|prvc|asistido\s+controlado)|"
+        r"tubo\s+orotraqueal|\btot\b|\biot\b|intubaci[oó]n\s+orotraqueal|tubo\s+en\s+t|peep\s*:?\s*\d+|"
+        r"asistencia\s+respiratoria\s+mecanica|con\s+ventilador\s+mecanico|bajo\s+ventilacion\s+mecanica)\b",
+        clean_low,
+    ):
+        vent_tier = 4
+        vent_label = "VMI (Ventilación Mecánica Invasiva)"
+    elif re.search(r"\b(vmni|cpap|bipap|ventilacion\s+(?:no\s+invasiva|mecanica\s+no\s+invasiva))\b", clean_low):
+        vent_tier = 3
+        vent_label = "VMNI / CPAP / BiPAP"
+    elif re.search(r"\b(canula\s+nasal\s+de\s+alto\s+flujo|\bcnaf\b|oxigeno\s+de\s+alto\s+flujo)\b", clean_low):
+        vent_tier = 2
+        vent_label = "Alto Flujo (CNAF)"
+    elif re.search(
+        r"\b(puntas\s+nasales|canula\s+nasal|mascarilla\s+(?:simple|con\s+reservorio|de\s+reservorio|venturi)|"
+        r"tienda\s+de\s+traqueostomia|oxigeno\s+suplementario|o2\s+por)\b",
+        clean_low,
+    ):
+        vent_tier = 1
+        vent_label = "Oxigenoterapia Convencional"
+
+    return {
+        "vasoactives": vaso,
+        "antibiotics": abx,
+        "sedoanalgesia": sedo,
+        "vent_tier": vent_tier,
+        "vent_label": vent_label,
+    }
+
+
+def consolidate_episode_therapies(
+    clinical_docs: list[ParsedDocument],
+    parsed_indications: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Aggregate therapies across all EVOLUCION/ALTA/ADMISION notes and INDICACIONES sheets."""
+    vaso_days: dict[str, set[str]] = {}
+    abx_days: dict[str, set[str]] = {}
+    sedo_days: dict[str, set[str]] = {}
+    best_tier = 0
+    best_vent = "Aire Ambiente / Sin soporte"
+
+    sources: list[tuple[Optional[date], dict[str, Any]]] = []
+    for d in clinical_docs:
+        if d.text:
+            sources.append((d.doc_date, extract_doc_therapies(d.text)))
+    for idx_i, ind in enumerate(parsed_indications or []):
+        th = ind.get("therapies")
+        if th is None and ind.get("text"):
+            th = extract_doc_therapies(str(ind["text"]))
+        sources.append((ind.get("doc_date"), th or {}))
+
+    for idx_s, (dt, th) in enumerate(sources):
+        day_key = dt.isoformat() if isinstance(dt, date) else f"doc_{idx_s}"
+        for drug in th.get("vasoactives", []):
+            vaso_days.setdefault(drug, set()).add(day_key)
+        for drug in th.get("antibiotics", []):
+            abx_days.setdefault(drug, set()).add(day_key)
+        for drug in th.get("sedoanalgesia", []):
+            sedo_days.setdefault(drug, set()).add(day_key)
+        vt = int(th.get("vent_tier") or 0)
+        if vt > best_tier:
+            best_tier = vt
+            best_vent = str(th.get("vent_label") or best_vent)
+
+    def _fmt_drugs(dmap: dict[str, set[str]], max_items: int = 8) -> str:
+        items = sorted(dmap.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:max_items]
+        return ", ".join(f"{name} ({len(days)}d)" for name, days in items)
+
+    vaso_names = ", ".join(k for k, _ in sorted(vaso_days.items(), key=lambda kv: (-len(kv[1]), kv[0])))
+    abx_names = ", ".join(k for k, _ in sorted(abx_days.items(), key=lambda kv: (-len(kv[1]), kv[0])))
+    sedo_names = ", ".join(k for k, _ in sorted(sedo_days.items(), key=lambda kv: (-len(kv[1]), kv[0])))
+
+    summary_parts: list[str] = []
+    if vaso_days:
+        summary_parts.append("Vasoactivos: " + _fmt_drugs(vaso_days))
+    if abx_days:
+        summary_parts.append("Antibióticos: " + _fmt_drugs(abx_days))
+    if sedo_days:
+        summary_parts.append("Sedoanalgesia: " + _fmt_drugs(sedo_days))
+    if best_tier >= 2:
+        summary_parts.append("Soporte: " + best_vent)
+
+    return {
+        "has_vasoactives": bool(vaso_days),
+        "vasoactives_list": vaso_names[:390] if vaso_names else None,
+        "has_antibiotics": bool(abx_days),
+        "antibiotics_list": abx_names[:490] if abx_names else None,
+        "has_sedoanalgesia": bool(sedo_days),
+        "sedoanalgesia_list": sedo_names[:390] if sedo_names else None,
+        "has_mechanical_vent": best_tier >= 2,
+        "ventilation_mode": best_vent,
+        "indications_count": len(parsed_indications or []),
+        "therapies_summary": " | ".join(summary_parts) if summary_parts else None,
+    }
+
+
 def parse_document(
     entry: RawFileEntry,
     folder_year: Optional[int],
@@ -444,6 +661,13 @@ def parse_document(
     )
     declared_alta = role == "ALTA" or (
         role != "ADMISION" and bool(re.search(alta_body_rx, low_clean_alta))
+    ) or bool(
+        re.search(
+            r"\b(?:alta\s+por\s+(?:u\.?[ct]\.?i\.?|terapia\s+intensiva|unidad\s+de\s+cuidados\s+intensivos)|"
+            r"(?:se\s+(?:decide|otorga|indica)|dad[oa])\s+(?:su\s+)?alta\s+(?:por|de)\s+(?:u\.?[ct]\.?i\.?|terapia\s+intensiva)|"
+            r"pasa\s+a\s+salas(?:\s+generales)?)\b",
+            low_clean_alta,
+        )
     )
 
     return ParsedDocument(
@@ -476,6 +700,7 @@ def summarize_episode(
     month: Optional[int],
     duplicate_files_skipped: int,
     in_altas_subdir: bool = False,
+    parsed_indications: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Consolidate all documents of one ICU stay into the final structured episode JSON."""
     # Sort chronologically: dated docs first, undated at end
@@ -544,12 +769,21 @@ def summarize_episode(
 
     # Dates & Length of Stay
     all_dates = [d.doc_date for d in ordered if d.doc_date is not None]
+    for ind_item in (parsed_indications or []):
+        if isinstance(ind_item.get("doc_date"), date):
+            all_dates.append(ind_item["doc_date"])
     for ind_fn in indicaciones_dates:
         ind_dt = extract_date_str(ind_fn, default_year=year)
         if ind_dt:
             all_dates.append(ind_dt)
 
     if adm_doc and adm_doc.doc_date:
+        # If an unclosed draft/pre-op admission sits >7d before the real ICU admission with no clinical notes in between, anchor on the later ICU admission
+        dated_adms = [d for d in adm_docs if d.doc_date is not None]
+        if len(dated_adms) >= 2 and (dated_adms[-1].doc_date - dated_adms[0].doc_date).days > 7:
+            middle_activity = any(dated_adms[0].doc_date < dt < dated_adms[-1].doc_date for dt in all_dates)
+            if not middle_activity:
+                adm_doc = dated_adms[-1]
         adm_cands = [adm_doc.doc_date]
         for dt in all_dates:
             if 0 < (adm_doc.doc_date - dt).days <= 5:
@@ -560,6 +794,8 @@ def summarize_episode(
     discharge_date = close_doc.doc_date if (close_doc and close_doc.doc_date) else (max(all_dates) if all_dates else None)
     if all_dates and discharge_date and max(all_dates) > discharge_date and close_doc and close_doc.role == "EVOLUCION":
         discharge_date = max(all_dates)
+
+    has_formal_alta = bool(def_docs or alta_docs or any(d.declared_alta_solicitada for d in ordered))
 
     los_days: Optional[int] = None
     if admission_date and discharge_date:
@@ -585,6 +821,12 @@ def summarize_episode(
                 break
 
     discharge_dx = list(close_doc.diagnoses) if close_doc else []
+    if close_doc and close_doc.role in ("ALTA", "DEFUNCION") and close_doc.text:
+        split_adm, split_dis = extract_split_diagnoses(close_doc.text)
+        if split_dis:
+            discharge_dx = split_dis
+        if split_adm and (not admission_dx or close_doc is adm_doc):
+            admission_dx = split_adm
     if not discharge_dx and ordered:
         for d in reversed(ordered):
             if d.diagnoses:
@@ -620,17 +862,35 @@ def summarize_episode(
 
     primary_dx = discharge_dx[0] if discharge_dx else (admission_dx[0] if admission_dx else None)
 
+    therapies = consolidate_episode_therapies(ordered, parsed_indications=parsed_indications)
+
     # Compact excerpt for web audit without storing full raw Word files
     excerpt_parts: list[str] = []
     if adm_doc and adm_doc.text:
         excerpt_parts.append(f"=== {adm_doc.entry.filename} ===\n" + adm_doc.text[:1800])
     if close_doc and close_doc is not adm_doc and close_doc.text:
         excerpt_parts.append(f"=== {close_doc.entry.filename} ===\n" + close_doc.text[:1800])
+    if parsed_indications:
+        last_ind = max(parsed_indications, key=lambda x: x.get("doc_date") or date.min)
+        if last_ind.get("text"):
+            excerpt_parts.append(f"=== INDICACIONES ({last_ind.get('filename')}) ===\n" + str(last_ind["text"])[:1200])
+
+    # V2 Alta-driven accounting axis: year/month follow Nota de Alta / discharge_date (fallback admission_date)
+    adm_year = admission_date.year if admission_date else year
+    adm_month = admission_date.month if admission_date else month
+    dis_year = discharge_date.year if discharge_date else None
+    dis_month = discharge_date.month if discharge_date else None
+    axis_year = dis_year if dis_year is not None else adm_year
+    axis_month = dis_month if dis_month is not None else adm_month
 
     return {
         "episode_key": episode_key,
-        "year": admission_date.year if admission_date else year,
-        "month": admission_date.month if admission_date else month,
+        "year": axis_year,
+        "month": axis_month,
+        "admission_year": adm_year,
+        "admission_month": adm_month,
+        "discharge_year": dis_year,
+        "discharge_month": dis_month,
         "folder_paths": folder_paths,
         "patient_name": patient_name,
         "patient_name_folder": folder_patient_name,
@@ -644,6 +904,17 @@ def summarize_episode(
         "discharge_date": discharge_date.isoformat() if discharge_date else None,
         "los_days": los_days,
         "stay_status": stay_status,
+        "has_formal_alta": has_formal_alta,
+        "has_vasoactives": therapies["has_vasoactives"],
+        "vasoactives_list": therapies["vasoactives_list"],
+        "has_antibiotics": therapies["has_antibiotics"],
+        "antibiotics_list": therapies["antibiotics_list"],
+        "has_sedoanalgesia": therapies["has_sedoanalgesia"],
+        "sedoanalgesia_list": therapies["sedoanalgesia_list"],
+        "has_mechanical_vent": therapies["has_mechanical_vent"],
+        "ventilation_mode": therapies["ventilation_mode"],
+        "indications_count": therapies["indications_count"],
+        "therapies_summary": therapies["therapies_summary"],
         "primary_diagnosis": primary_dx,
         "admission_diagnoses": admission_dx,
         "discharge_diagnoses": discharge_dx,
@@ -662,6 +933,15 @@ def summarize_episode(
                 "md5": d.entry.md5,
             }
             for d in ordered
+        ] + [
+            {
+                "filename": ind_i["filename"],
+                "rel_path": ind_i["rel_path"],
+                "role": "INDICACION",
+                "doc_date": ind_i["doc_date"].isoformat() if isinstance(ind_i.get("doc_date"), date) else None,
+                "md5": ind_i["md5"],
+            }
+            for ind_i in sorted((parsed_indications or []), key=lambda x: x.get("doc_date") or date.min)
         ],
         "clinical_excerpt": "\n\n".join(excerpt_parts),
     }

@@ -113,18 +113,33 @@ function init_sqlite_schema(PDO $pdo): void
             episode_key TEXT NOT NULL UNIQUE,
             year INTEGER NULL,
             month INTEGER NULL,
+            admission_year INTEGER NULL,
+            admission_month INTEGER NULL,
+            discharge_year INTEGER NULL,
+            discharge_month INTEGER NULL,
             folder_paths TEXT NULL,
             age_at_admission INTEGER NULL,
             admission_date TEXT NULL,
             discharge_date TEXT NULL,
             los_days INTEGER NULL,
             stay_status TEXT NOT NULL DEFAULT 'SIN_NOTA_ALTA',
+            has_formal_alta INTEGER NOT NULL DEFAULT 0,
             is_postoperative INTEGER NOT NULL DEFAULT 0,
             is_cardiac_surgery INTEGER NOT NULL DEFAULT 0,
             origin_service TEXT NULL,
             primary_diagnosis TEXT NULL,
             categories_cache TEXT NULL,
             keywords_cache TEXT NULL,
+            has_vasoactives INTEGER NOT NULL DEFAULT 0,
+            vasoactives_list TEXT NULL,
+            has_antibiotics INTEGER NOT NULL DEFAULT 0,
+            antibiotics_list TEXT NULL,
+            has_sedoanalgesia INTEGER NOT NULL DEFAULT 0,
+            sedoanalgesia_list TEXT NULL,
+            has_mechanical_vent INTEGER NOT NULL DEFAULT 0,
+            ventilation_mode TEXT NULL,
+            indications_count INTEGER NOT NULL DEFAULT 0,
+            therapies_summary TEXT NULL,
             is_readmission INTEGER NOT NULL DEFAULT 0,
             episode_sequence INTEGER NOT NULL DEFAULT 1,
             days_since_prev_discharge INTEGER NULL,
@@ -190,7 +205,34 @@ function init_sqlite_schema(PDO $pdo): void
 
 function ensure_sqlite_indexes(PDO $pdo): void
 {
-    $hasIdx = $pdo->query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_ym' LIMIT 1")->fetchColumn();
+    $existingCols = [];
+    foreach ($pdo->query('PRAGMA table_info(episodes)') as $col) {
+        $existingCols[$col['name']] = true;
+    }
+    $v2Cols = [
+        'admission_year' => 'INTEGER NULL',
+        'admission_month' => 'INTEGER NULL',
+        'discharge_year' => 'INTEGER NULL',
+        'discharge_month' => 'INTEGER NULL',
+        'has_formal_alta' => 'INTEGER NOT NULL DEFAULT 0',
+        'has_vasoactives' => 'INTEGER NOT NULL DEFAULT 0',
+        'vasoactives_list' => 'TEXT NULL',
+        'has_antibiotics' => 'INTEGER NOT NULL DEFAULT 0',
+        'antibiotics_list' => 'TEXT NULL',
+        'has_sedoanalgesia' => 'INTEGER NOT NULL DEFAULT 0',
+        'sedoanalgesia_list' => 'TEXT NULL',
+        'has_mechanical_vent' => 'INTEGER NOT NULL DEFAULT 0',
+        'ventilation_mode' => 'TEXT NULL',
+        'indications_count' => 'INTEGER NOT NULL DEFAULT 0',
+        'therapies_summary' => 'TEXT NULL',
+    ];
+    foreach ($v2Cols as $colName => $colDef) {
+        if (!isset($existingCols[$colName])) {
+            $pdo->exec("ALTER TABLE episodes ADD COLUMN $colName $colDef");
+        }
+    }
+
+    $hasIdx = $pdo->query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_vent' LIMIT 1")->fetchColumn();
     if ($hasIdx) {
         return;
     }
@@ -199,12 +241,17 @@ function ensure_sqlite_indexes(PDO $pdo): void
         CREATE INDEX IF NOT EXISTS idx_doc_id ON patients(document_id);
         CREATE INDEX IF NOT EXISTS idx_name ON patients(canonical_name);
         CREATE INDEX IF NOT EXISTS idx_ym ON episodes(year, month);
+        CREATE INDEX IF NOT EXISTS idx_dis_ym ON episodes(discharge_year, discharge_month);
         CREATE INDEX IF NOT EXISTS idx_status ON episodes(stay_status);
         CREATE INDEX IF NOT EXISTS idx_cardiac ON episodes(is_cardiac_surgery);
         CREATE INDEX IF NOT EXISTS idx_readm ON episodes(is_readmission);
         CREATE INDEX IF NOT EXISTS idx_review ON episodes(needs_review);
         CREATE INDEX IF NOT EXISTS idx_adm_date ON episodes(admission_date);
         CREATE INDEX IF NOT EXISTS idx_batch ON episodes(batch_id);
+        CREATE INDEX IF NOT EXISTS idx_vaso ON episodes(has_vasoactives);
+        CREATE INDEX IF NOT EXISTS idx_abx ON episodes(has_antibiotics);
+        CREATE INDEX IF NOT EXISTS idx_sedo ON episodes(has_sedoanalgesia);
+        CREATE INDEX IF NOT EXISTS idx_vent ON episodes(has_mechanical_vent);
         CREATE INDEX IF NOT EXISTS idx_phase ON diagnoses(phase);
         CREATE INDEX IF NOT EXISTS idx_md5 ON episode_documents(file_md5);
     ");

@@ -12,12 +12,40 @@ require_once __DIR__ . '/lib/Importer.php';
 header('Content-Type: application/json; charset=UTF-8');
 
 if (!current_user()) {
-    echo json_encode(['ok' => false, 'error' => 'Sesión expirada']);
+    echo json_encode(['ok' => false, 'error' => 'Sesión expirada. Inicia sesión nuevamente.']);
+    exit;
+}
+if (empty($_POST) && empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+    $pms = ini_get('post_max_size') ?: '8M';
+    echo json_encode(['ok' => false, 'error' => "La petición excede post_max_size ($pms) del servidor."]);
     exit;
 }
 verify_csrf();
 
 $action = $_POST['action'] ?? '';
+
+if ($action === 'import_json_chunk') {
+    @set_time_limit(180);
+    $rawChunk = (string)($_POST['episodes_json'] ?? '');
+    $srcName = trim((string)($_POST['source_name'] ?? 'lote_json.json')) ?: 'lote_json.json';
+    $chunk = json_decode($rawChunk, true);
+    if (!is_array($chunk)) {
+        echo json_encode(['ok' => false, 'error' => 'Lote JSON inválido en este fragmento.']);
+        exit;
+    }
+    $pdo = get_db();
+    $user = current_user();
+    $res = $chunk
+        ? Importer::importEpisodes($pdo, $chunk, $srcName, 'JSON_LOTE', $user['username'])
+        : ['imported' => 0, 'updated' => 0, 'patients_touched' => 0];
+    echo json_encode([
+        'ok' => true,
+        'imported' => (int)($res['imported'] ?? 0),
+        'updated' => (int)($res['updated'] ?? 0),
+        'patients_touched' => (int)($res['patients_touched'] ?? 0),
+    ]);
+    exit;
+}
 $jobDirBase = __DIR__ . '/data/tmp_jobs';
 if (!is_dir($jobDirBase) && !@mkdir($jobDirBase, 0775, true) && !is_dir($jobDirBase)) {
     echo json_encode(['ok' => false, 'error' => 'No se pudo crear data/tmp_jobs (verifica permisos de escritura en data/)']);

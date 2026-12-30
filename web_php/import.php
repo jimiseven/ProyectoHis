@@ -12,6 +12,12 @@ $activeTab = $_POST['tab'] ?? ($_GET['tab'] ?? 'single');
 $previewEpisode = null;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (empty($_POST) && empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+        $postMax = ini_get('post_max_size') ?: '8M';
+        set_flash('error', "El archivo enviado supera el límite post_max_size ($postMax) de tu servidor PHP en cPanel. Usa el botón de subida por lotes en esta misma pestaña.");
+        header('Location: import.php?tab=' . urlencode((string)$activeTab));
+        exit;
+    }
     verify_csrf();
     $action = $_POST['action'] ?? '';
 
@@ -262,20 +268,25 @@ require __DIR__ . '/includes/header.php';
 
   <!-- TAB 3: SUBIR LOTE JSON -->
   <div id="tab-json" class="tab-panel <?= $activeTab === 'json' ? 'active' : '' ?>">
-    <p class="sub">Ideal para subir los históricos completos (<code>lote_2024.json</code>, etc.) generados con el script local <code>procesar_uci.bat</code> (incluye archivos <code>.doc</code> antiguos y consolidación entre años).</p>
-    <form method="post" enctype="multipart/form-data">
+    <p class="sub">Ideal para subir los históricos completos (<code>lote_2023_2026.json</code>, etc.) generados con el script local. Se procesa por fragmentos pequeños vía AJAX para evitar límites de subida (<code>post_max_size</code>) y tiempo de ejecución en cPanel.</p>
+    <form method="post" enctype="multipart/form-data" id="jsonUploadForm" onsubmit="return startJsonBatch(event)">
       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
       <input type="hidden" name="action" value="import_json">
       <div class="field" style="margin-bottom:12px;">
         <label>Seleccionar archivo .json generado</label>
-        <input type="file" name="json_file" accept=".json,application/json">
+        <input type="file" name="json_file" id="jsonFileInput" accept=".json,application/json">
       </div>
       <div class="field" style="margin-bottom:14px;">
         <label>O pega aquí el JSON directamente (opcional)</label>
-        <textarea name="json_text" rows="5" placeholder='{"episodes": [...]}'></textarea>
+        <textarea name="json_text" id="jsonTextInput" rows="5" placeholder='{"episodes": [...]}'></textarea>
       </div>
-      <button type="submit" class="btn btn-success">Importar Lote JSON a la Base de Datos</button>
+      <button type="submit" class="btn btn-success" id="btnStartJson">Importar Lote JSON a la Base de Datos</button>
     </form>
+    <div id="jsonStatusBox" style="display:none;margin-top:14px;">
+      <div id="jsonStatusText" style="font-weight:600;margin-bottom:6px;">Preparando archivo JSON...</div>
+      <div class="progress-bar"><div class="progress-fill" id="jsonProgressFill"></div></div>
+      <pre class="excerpt" id="jsonLog" style="max-height:200px;margin-top:8px;"></pre>
+    </div>
   </div>
 </div>
 
@@ -343,6 +354,85 @@ async function startZipBatch() {
   } finally {
     btn.disabled = false;
   }
+}
+
+async function startJsonBatch(e) {
+  e.preventDefault();
+  const fileInp = document.getElementById('jsonFileInput');
+  const txtInp = document.getElementById('jsonTextInput');
+  const btn = document.getElementById('btnStartJson');
+  const box = document.getElementById('jsonStatusBox');
+  const statusEl = document.getElementById('jsonStatusText');
+  const fill = document.getElementById('jsonProgressFill');
+  const log = document.getElementById('jsonLog');
+
+  let rawJson = '';
+  let srcName = 'json_manual.json';
+  if (fileInp.files && fileInp.files.length) {
+    srcName = fileInp.files[0].name;
+    rawJson = await fileInp.files[0].text();
+  } else if (txtInp.value.trim() !== '') {
+    rawJson = txtInp.value.trim();
+  } else {
+    alert('Selecciona un archivo .json o pega el contenido JSON primero.');
+    return false;
+  }
+
+  btn.disabled = true;
+  box.style.display = 'block';
+  log.textContent = '';
+  fill.style.width = '3%';
+  statusEl.textContent = 'Leyendo y validando estructura JSON...';
+
+  try {
+    const parsed = JSON.parse(rawJson);
+    const episodes = Array.isArray(parsed)
+      ? parsed
+      : (Array.isArray(parsed.episodes) ? parsed.episodes : [parsed]);
+    if (!episodes.length) throw new Error('El JSON no contiene episodios.');
+
+    const total = episodes.length;
+    const chunkSize = 20;
+    let totalNew = 0;
+    let totalUpd = 0;
+    const csrf = <?= json_encode(csrf_token()) ?>;
+
+    for (let i = 0; i < total; i += chunkSize) {
+      const slice = episodes.slice(i, i + chunkSize);
+      const fd = new FormData();
+      fd.append('action', 'import_json_chunk');
+      fd.append('csrf_token', csrf);
+      fd.append('source_name', srcName);
+      fd.append('episodes_json', JSON.stringify(slice));
+
+      const resp = await fetch('ajax_import.php', {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-TOKEN': csrf }
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || ('Error HTTP ' + resp.status));
+      }
+      totalNew += (data.imported || 0);
+      totalUpd += (data.updated || 0);
+      const done = Math.min(total, i + slice.length);
+      const pct = Math.round((done / total) * 100);
+      fill.style.width = pct + '%';
+      statusEl.textContent = `Importando ${done} de ${total} episodios (${pct}%)...`;
+      log.textContent += `Lote ${done}/${total}: +${data.imported} nuevos, ${data.updated} actualizados\n`;
+      log.scrollTop = log.scrollHeight;
+    }
+
+    fill.style.width = '100%';
+    statusEl.innerHTML = `¡Importación completada! ${totalNew} nuevos episodios, ${totalUpd} actualizados. <a class="btn btn-sm" style="margin-left:8px;" href="index.php">Ir al Dashboard</a>`;
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
 }
 </script>
 <?php require __DIR__ . '/includes/footer.php'; ?>
